@@ -2082,4 +2082,110 @@ def mix_language(total, bgm, lines, audios, lang):
         fc = (f"[0:a]volume={BGM_VOLUME}[b];[1:a]aresample=44100,volume={VOICE_VOLUME}[d];"
               f"[b][d]amix=inputs=2:duration=first:dropout_transition=0{n}[m];"
               f"[m]alimiter=limit=0.95,apad[a]")
+return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
+                f'-c:a aac -b:a 192k -ar 44100 -ac 2 -t {total:.3f} "{out}"')
+
+    r = sh(build(True), check=False)
+    if r.returncode != 0:  # pazhaya ffmpeg-la normalize illa
+        sh(build(False))
+    return out
+
+
+def mux_all(video, mixes, fmt):
+    """Ellaa mozhi audio track-aiyum ORE video file-la serkkum (thaniththaniyaa varaadhu)."""
+    check_cancel()
+    is_mkv = fmt == "mkv"
+    n = len(mixes)
+    inputs = f'-i "{video}" ' + "".join(f'-i "{p}" ' for _, p in mixes)
+    maps = "-map 0:v:0 " + "".join(f"-map {k + 1}:a " for k in range(n))
+    orig_t = is_mkv and ORIG_TRACK
+    if orig_t:
+        maps += "-map 0:a:0? "                      # asal audio kadaisi track-aa (ORIG_TRACK=1 mattum)
+    meta = ""
+    for k, (lang, _) in enumerate(mixes):
+        L = LANGS[lang]
+        meta += f'-metadata:s:a:{k} language={L["tag"]} -metadata:s:a:{k} title="{L["name"]} Dub" '
+    if orig_t:
+        meta += f'-metadata:s:a:{n} language=und -metadata:s:a:{n} title="Original" '
+    disp = "-disposition:a:0 default " + "".join(
+        f"-disposition:a:{k} 0 " for k in range(1, n + (1 if orig_t else 0)))
+    tail = "" if is_mkv else "-movflags +faststart "
+    out = f'"{OUTPUT_VIDEO}"'
+    r = sh(f"ffmpeg -y {inputs}{maps}-c copy {meta}{disp}{tail}{out}", check=False)
+    if r.returncode != 0:                           # video codec container-ku set aagala -> re-encode
+        print("  copy fail, video-va re-encode pannuren:", r.stderr[-200:])
+        sh(f"ffmpeg -y {inputs}{maps}-c:v libx264 -preset veryfast -crf 20 -c:a copy {meta}{disp}{tail}{out}")
+    print(f"\nMudinjadhu -> {OUTPUT_VIDEO}")
+
+
+# ----------------------------- MAIN -----------------------------------------
+def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
+    """Oru video-va thervu seytha mozhi(galil) dub panni, ORE video file-aa output path-a tharum. (Bot idhai kooppidum)"""
+    global WORK, OUTPUT_VIDEO, CANCEL, _P
+    CANCEL = cancel if cancel is not None else threading.Event()
+
+    def _P(msg=None, pct=None):  # noqa: F811  (progress + percentage)
+        try:
+            progress(msg, pct)
+        except TypeError:          # pazhaya progress(msg) mattum edukkum function
+            progress(msg)
+        except Exception:  # noqa
+            pass
+    langs = [l for l in LANG_ORDER if l in set(langs)] or ["ta"]
+    WORK = os.path.join(job_dir, "work")
+    fmt = "mkv" if (str(fmt).lower() == "mkv" or len(langs) > 1) else "mp4"   # pala mozhi -> orey MKV
+    OUTPUT_VIDEO = os.path.join(job_dir, f"dubbed_{'_'.join(langs)}.{fmt}")
+    os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
+    total = duration(video)
+    _P(f"Video: {total/60:.1f} நிமிடம். BGM பிரிக்கிறேன்...", 10)
+    bgm = step_bgm(video)
+    check_cancel()
+    _P("📝 Script எழுதுறேன் (யார் என்ன பேசுறாங்க + நேரம்)...", 30)
+    script = step_script(video)
+    if "ta" in langs and not script.get("tamil_done"):
+        _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
+        finish_tamil(script)
+    ls = script["lines"]
+    voc_ = os.path.join(WORK, "vocals.wav")
+    if script.get("external") and ls and os.path.exists(voc_):
+        try:                                           # unga script video-vin ethanai sadhaveegatham-a cover pannuthu?
+            segs_ = speech_segments(speech_mask(voc_))
+            gap_ = sum(1 for a_, b_ in segs_ if not any(min(b_, l["end"]) - max(a_, l["start"]) > 0.15 for l in ls))
+            if len(segs_) > 15 and gap_ / len(segs_) > 0.3:
+                progress(f"⚠️ Script-ல {len(ls)} வரிகள் மட்டும்தான் இருக்கு, ஆனா வீடியோவுல சுமார் {len(segs_)} பேச்சு "
+                         f"இடங்கள் இருக்கு. {gap_} இடங்கள்ல அசல் (English) குரல் அப்படியே இருக்கும். "
+                         f"முழு episode script அனுப்பிட்டு மறுபடி முயற்சி பண்ணுங்க.")
+        except Exception as e:  # noqa
+            print("  script coverage check fail:", str(e)[:100])
+    span = f" ({ls[0]['start']:.0f}s - {ls[-1]['end']:.0f}s)" if ls else ""
+    names = " + ".join(LANGS[l]["native"] for l in langs)
+    _P(f"{len(ls)} வரிகள்{span}, {len(script['characters'])} characters. {names} குரல் உருவாக்குறேன்...", 50)
+    mixes, n = [], len(langs)
+    for k, lang in enumerate(langs):
+        check_cancel()
+        L = LANGS[lang]
+        p0, p1 = 50 + 40 * k / n, 50 + 40 * (k + 1) / n
+        _P(f"🌐 {L['native']} மொழிபெயர்க்கிறேன்...", p0)
+        texts = step_translate(script, lang)
+        audios = step_tts(script, texts, lang, p0, p1)
+        if STATS["tts_failed"]:
+            progress(f"⚠️ {L['native']}: {STATS['tts_failed']} வரிகளுக்கு குரல் வரல (Gemini limit). மறுபடி அனுப்பிப் பாருங்க.")
+        if STATS.get("untranslated"):
+            progress(f"⚠️ {L['native']}: {STATS['untranslated']} வரிகளை மொழிபெயர்க்க முடியல, அங்க குரல் இருக்காது (அமைதி). மறுபடி ஓட்டினா சரியாகலாம்.")
+        _P(f"🎬 {L['native']} audio கலக்கிறேன்...", p1)
+        mixes.append((lang, mix_language(total, bgm, script["lines"], audios, lang)))
+        del audios
+        if STATS.get("undubbed"):
+            progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
+                     f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
+        if STATS.get("orig_kept"):
+            progress(f"⚠️ {L['native']}: KEEP_ORIGINAL=1 -> {STATS['orig_kept']} இடங்கள்ல அசல் குரல் சேர்த்தேன்.")
+    _P("🎬 எல்லாத்தையும் ஒரே வீடியோவில் சேர்க்கிறேன்...", 94)
+    mux_all(video, mixes, fmt)
+    return OUTPUT_VIDEO
+
+
+if __name__ == "__main__":
+    video = find_video()
+    dub(video, OUT_DIR, langs=[x for x in os.environ.get("DUB_LANGS", "ta").split(",") if x])
  
