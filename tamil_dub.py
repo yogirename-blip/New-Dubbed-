@@ -451,6 +451,9 @@ Read every line aloud in your head; if it sounds like reading from a book or a n
 Pronouns: angry / hostile / equal / younger -> நீ, உன், -ற, -ட forms (e.g. "என்ன தொட வந்தியா?"), NOT "நீங்கள் என்னை தொட வந்தீர்கள்".
 Use நீங்க only for elders, boss, polite strangers. Every line is DIRECT speech, never reported speech (no "...என்று", no "...அப்படின்னு" at the end).
 Give each character their own manner (cold / firm / playful); do not make every woman sound cute.
+GROUP BANTER: when 2-3 people chat casually, write it like real friends talking - very short lines, quick reactions, interruptions,
+half sentences, fillers (அட, டேய், ஹ்ம், சரி சரி, என்னடா, ஆமால்ல), questions answered with questions. NEVER explain in complete textbook sentences,
+never make a casual chat sound like each person reciting a paragraph. Each line must be SHORTER or equal to the original in speaking time.
 
 Speakers: use the video (who is on screen, who is speaking) and the voices to decide who speaks.
 Use stable IDs like C1, C2, C3. The same person must ALWAYS get the same ID.
@@ -521,6 +524,10 @@ polite stranger. Example: "நீங்கள் என்னை தொட வ�
 In speech the object ending -ஐ is dropped: என்னை->என்ன, உன்னை->உன்ன, அவனை->அவன.
 DIRECT SPEECH ONLY: every line is what the person SAYS to the other person. Never write it as a report or quote
 (no "...என்று சொன்னாள்", no trailing "...ன்னு" / "...அப்படின்னு"). If the English is "You came to touch me?" the Tamil is "என்ன தொட வந்தியா?".
+LENGTH BUDGET: every item has "sec" and "max_chars". The Tamil MUST be at most max_chars characters (it is spoken in "sec" seconds at normal
+relaxed speed; if longer, the actor has to rush and it sounds like reciting). Cut words, keep the meaning and the attitude.
+GROUP BANTER: if neighbouring lines (prev/next) are other speakers chatting casually, make it a quick back-and-forth: short, overlapping-feeling
+reactions and fillers (அட, டேய், ஹ்ம், சரி சரி, ஆமால்ல), half sentences, not complete explanations.
 EACH CHARACTER SOUNDS DIFFERENT: a cold or serious character speaks short, flat and sharp; a teacher / authority speaks firm;
 only a clearly cute or childlike character gets soft, playful words. Do NOT give every woman a sweet, cute, high-pitched tone
 and do not add cute endings (-ம்மா, -ங்க ணா, -ப்பா) unless the original character really talks like that.
@@ -862,6 +869,7 @@ def polish(lines, chars, strict=False):
                           "emotion": ln.get("emotion", "neutral"),
                           "scene": ln.get("scene", ""), "to": ln.get("to", ""),
                           "en": ln.get("english", "") or ln.get("original", ""), "ta": ln["tamil"],
+                          "sec": round(ln["end"] - ln["start"], 1), "max_chars": max(6, int((ln["end"] - ln["start"]) * 11)),
                           "prev2": prev2_, "prev": prev_, "next": next_, "next2": next2_})
         prompt = POLISH_PROMPT.format(items=json.dumps(items, ensure_ascii=False))
         if strict:
@@ -1869,29 +1877,38 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
                 print(f"  ref stats {cid} fail: {str(e)[:100]}")
         print("  reference pitch (Hz):", {c: (round(v["f0"]) if v.get("f0") else None) for c, v in OMNI["ref_stats"].items()})
     OMNI["refs_emo"] = {}                                    # (character, emotion) -> andha uNarchiyil pesina asal clip
-    if mask is not None and OMNI_EMO_REF:                    # default OFF: ovvoru emotion-kum vera clip = vera kural
+    if mask is not None and (OMNI_EMO_REF or OMNI_STYLE_REF):   # emotion-wise clip; STYLE_REF-la base kural-oda othukkaadha clip reject aagum
         for cid in chars:
+            base_e = OMNI.get("ref_stats", {}).get(cid, {}).get("emb")
+            if base_e is None and not OMNI_EMO_REF:
+                continue
+            others_ = [o for o in lines if o.get("speaker") != cid]
             for emo in ("angry", "shout", "sad", "scared", "happy", "whisper"):
-                best, bscore = None, 0.0
+                cand = []
                 for ln in lines:
-                    if ln.get("speaker") != cid or ln.get("emotion") != emo or not ln.get("original"):
+                    if ln.get("speaker") != cid or ln.get("emotion") != emo:
                         continue
                     d = ln["end"] - ln["start"]
                     if not 1.5 <= d <= 14.0:
                         continue
+                    if any(o["start"] < ln["end"] and o["end"] > ln["start"] for o in others_):
+                        continue
                     a, b = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
                     frac = float(mask[a:b].mean()) if b > a else 0.0
-                    score = frac * min(d, 8.0)
-                    if frac >= 0.5 and score > bscore:
-                        best, bscore = ln, score
-                if best is None:
-                    continue
-                epath = os.path.join(WORK, f"ref_{cid}_{emo}.wav")
-                r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{best['start']:.2f}",
-                                    "-t", f"{min(best['end'] - best['start'], 10.0):.2f}", "-i", voc,
-                                    "-ac", "1", "-ar", str(SR), epath], capture_output=True)
-                if r.returncode == 0 and os.path.exists(epath):
-                    OMNI["refs_emo"][(cid, emo)] = (epath, None if best.get("md") else best["original"])
+                    if frac >= 0.5:
+                        cand.append((frac * min(d, 8.0), ln))
+                for _, ln in sorted(cand, key=lambda t: -t[0])[:3]:
+                    ca = _cut_voc(voc, ln["start"], ln["start"] + min(ln["end"] - ln["start"], 10.0))
+                    if len(ca) < int(1.0 * SR):
+                        continue
+                    if not OMNI_EMO_REF:
+                        ce = spk_embed(ca)
+                        if ce is None or float(np.dot(ce, base_e)) < STYLE_REF_MIN_SIM:
+                            continue                           # vera kural pola irukku -> base kural-ae
+                    epath = os.path.join(WORK, f"ref_{cid}_{emo}.wav")
+                    write_wav(epath, ca, SR)
+                    OMNI["refs_emo"][(cid, emo)] = (epath, None if (REF_TEXT_AUTO or ln.get("md")) else ln["original"])
+                    break
         print(f"  OmniVoice emotion reference clips: {len(OMNI['refs_emo'])}")
     n_orig = sum(1 for v in OMNI["refs"].values() if not os.path.basename(v[0]).startswith("ref_" + lang + "_"))
     print(f"  OmniVoice reference: {len(OMNI['refs'])}/{len(chars)} characters ({n_orig} asal kural clone, "
@@ -1956,7 +1973,9 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
 
 
 # ------------------- Asal kural-ku othukkura: reference thervu + kural check (VOICE_MATCH) -------------------
-REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
+OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "1") != "0"        # 1 -> kobam/sogam/kathal variga-ku andha uNarchiyil pesina (aana ADHE kural) clip
+STYLE_REF_MIN_SIM = float(os.environ.get("STYLE_REF_MIN_SIM", "0.55"))
+REF_TEXT_AUTO = os.environ.get.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
 VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
 VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.35"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
@@ -2109,7 +2128,8 @@ def pick_reference(cid, lines, mask, voc):
     for ln, frac, d in segs:
         if d >= 2.5:
             e2 = ln["start"] + min(d, 10.0)
-            cands.append((_cut_voc(voc, ln["start"], e2), None if ln.get("md") else ln.get("original"), frac * min(d, 8.0), 1))
+            emo_w = {"shout": 0.4, "whisper": 0.5, "angry": 0.7, "scared": 0.7, "sad": 0.8}.get(ln.get("emotion"), 1.0)   # casual pechu clip = casual dub
+            cands.append((_cut_voc(voc, ln["start"], e2), None if ln.get("md") else ln.get("original"), frac * min(d, 8.0) * emo_w, 1))
     if len(cands) < 3 or max(c[2] for c in cands) < 2.0:       # kuttu varigal mattum -> serththu oru reference aakkum
         order = sorted(segs, key=lambda t: -(t[1] * min(t[2], 5.0)))
         parts, texts, tot = [], [], 0.0
@@ -2280,7 +2300,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             return i, read_wav(path)
         c = chars.get(ln["speaker"], {})
         system = style_text(c, ln.get("emotion", "neutral"), lang)
-        text = texts[i]
+        text = re.sub(r"\s*\.\s*$", "", str(texts[i])).replace(" - ", ", ")   # nadu-vula 'padikkura' maadhiri full-stop varaadhu
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
         orig_len = ln["end"] - ln["start"]
         allowed = max(orig_len, min(nxt - ln["start"] - 0.05, orig_len * 1.6 + 0.5))
@@ -2449,7 +2469,7 @@ ASR_RETRIES = int(os.environ.get("ASR_RETRIES", "2"))
 WHISPER_FALLBACK = os.environ.get("WHISPER_FALLBACK", "1") != "0"    # Gemini script fail aanaa Whisper-la mattum
 
 SPEAKER_MERGE = os.environ.get("SPEAKER_MERGE", "1") != "0"          # orey aalukku Gemini vera vera ID kudutha merge
-SPEAKER_MERGE_THR = float(os.environ.get("SPEAKER_MERGE_THR", "0.68"))
+SPEAKER_MERGE_THR = float(os.environ.get("SPEAKER_MERGE_THR", "0.76"))
 ROOM_MATCH = os.environ.get("ROOM_MATCH", "1") != "0"                # asal kural-oda EQ + echo-vai dub kural-ku poduradhu
 ROOM_MAX_WET = float(os.environ.get("ROOM_MAX_WET", "0.12"))
 EQ_MAX_DB = float(os.environ.get("EQ_MAX_DB", "4"))
@@ -2656,6 +2676,10 @@ def merge_similar_speakers(script):
                     if tot > 0.3:
                         return tot
             return tot
+        def alternations(c1_lines, c2_lines):
+            """Rendu perum maatri maatri pesinaa (A,B,A,B) = vera vera aal; merge pannaadhu."""
+            allx = sorted([(l["start"], 1) for l in c1_lines] + [(l["start"], 2) for l in c2_lines])
+            return sum(1 for k in range(1, len(allx)) if allx[k][1] != allx[k - 1][1])
         members = {}
         for cid in order:
             best, bs = None, SPEAKER_MERGE_THR
@@ -2663,7 +2687,7 @@ def merge_similar_speakers(script):
                 if chars.get(rep, {}).get("gender") != chars.get(cid, {}).get("gender"):
                     continue
                 sc = float(np.dot(embs[rep], embs[cid]))
-                if sc >= bs and overlap(members[rep], by[cid]) <= 0.3:
+                if sc >= bs and overlap(members[rep], by[cid]) <= 0.3 and alternations(members[rep], by[cid]) <= 2:
                     best, bs = rep, sc
             if best is None:
                 reps.append(cid)
@@ -2689,6 +2713,74 @@ def merge_similar_speakers(script):
     except Exception:  # noqa
         pass
     return merged
+
+
+
+SPK_VERIFY = os.environ.get("SPK_VERIFY", "1") != "0"                # ovvoru variyum asal kural-oda yaaru pesinaanu embedding-la check pannum
+SPK_VERIFY_MARGIN = float(os.environ.get("SPK_VERIFY_MARGIN", "0.12"))
+
+
+def verify_speakers(script):
+    """Gemini thappaa 'A pesinaan'-nu sonna varigalai (asal audio-la vera aal kural) sari seyyum;
+    asal audio-la kural illaadha (Gemini karpanai) varigalai neekkum. => 'pesaadhavan kural varadhu' fix."""
+    if not SPK_VERIFY or script.get("verified_done"):
+        return 0, 0
+    voc = os.path.join(WORK, "vocals.wav")
+    chars, lines = script["characters"], script["lines"]
+    if not os.path.exists(voc) or not lines:
+        return 0, 0
+    moved = dropped = 0
+    try:
+        mask = speech_mask(voc)
+        keep = []
+        for ln in lines:                                        # kural-ae illaadha idam -> karpanai vari
+            a, b = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
+            frac = float(mask[a:b].mean()) if b > a else 1.0
+            if ln["end"] - ln["start"] >= 0.5 and frac < 0.08 and not _in_song(ln["start"], ln["end"]):
+                dropped += 1
+                print(f"  verify: {ln['start']:.1f}-{ln['end']:.1f}s asal audio-la kural illa -> vari neekkapattadhu")
+                continue
+            keep.append(ln)
+        lines[:] = keep
+        if len(chars) >= 2 and _spk_clf() is not None:
+            embs = []
+            for i, ln in enumerate(lines):
+                d = ln["end"] - ln["start"]
+                ov = any(o is not ln and o["start"] < ln["end"] and o["end"] > ln["start"] for o in lines)
+                e = None
+                if d >= 1.0 and not ov:
+                    e = spk_embed(_cut_voc(voc, ln["start"], ln["start"] + min(d, 10.0)))
+                embs.append(e)
+            for i, ln in enumerate(lines):
+                if embs[i] is None:
+                    continue
+                sims = {}
+                for cid in chars:
+                    others = [embs[j] for j, l2 in enumerate(lines) if j != i and l2["speaker"] == cid and embs[j] is not None]
+                    if others:
+                        c = np.mean(others, 0)
+                        sims[cid] = float(np.dot(embs[i], c / (np.linalg.norm(c) + 1e-9)))
+                if not sims:
+                    continue
+                best = max(sims, key=sims.get)
+                own = sims.get(ln["speaker"])
+                if best != ln["speaker"] and sims[best] >= 0.45 and (own is None or sims[best] > own + SPK_VERIFY_MARGIN) \
+                        and chars.get(best, {}).get("gender") == chars.get(ln["speaker"], {}).get("gender"):
+                    print(f"  verify: {ln['start']:.1f}s {ln['speaker']} -> {best} (sim {sims[best]:.2f} vs {own if own is None else round(own, 2)})")
+                    ln["speaker"] = best
+                    moved += 1
+        used = {l["speaker"] for l in lines}
+        for cid in [c for c in chars if c not in used]:
+            chars.pop(cid, None)
+    except Exception as e:  # noqa
+        print("  speaker verify skip:", str(e)[:150])
+        return 0, 0
+    script["verified_done"] = True
+    try:
+        json.dump(script, open(os.path.join(WORK, "script.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except Exception:  # noqa
+        pass
+    return moved, dropped
 
 
 def _band_db(x, n_fft=2048, nfr=3000):
@@ -3052,6 +3144,9 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
     if n_merged:
         REPORT["merged"] = n_merged
         progress(f"👥 {n_merged} duplicate characters-a ore aalaa merge pannitten (kural maaraadhu).")
+    n_moved, n_dropped = verify_speakers(script)
+    if n_moved or n_dropped:
+        REPORT["verify"] = f"{n_moved} வரி குரல் மாற்றம், {n_dropped} வரி நீக்கம்"
     ls = script["lines"]
     voc_ = os.path.join(WORK, "vocals.wav")
     if script.get("external") and ls and os.path.exists(voc_):
@@ -3103,6 +3198,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
+        if REPORT.get("verify"):
+            rep_.append(f"speaker check: {REPORT['verify']}")
         if REPORT.get("whisper_lines"):
             rep_.append(f"{REPORT['whisper_lines']} வரிகள் Whisper fallback")
         if REPORT.get("key_rotations"):
