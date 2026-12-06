@@ -170,7 +170,52 @@ def get_api_key():
         return k
 
 
-client = genai.Client(api_key=get_api_key())
+def _load_keys():
+    """GEMINI_API_KEY, GEMINI_API_KEY_2..8, GEMINI_API_KEYS (comma) - ellaathaiyum serththu rotate pannum."""
+    names = ["GEMINI_API_KEY"] + [f"GEMINI_API_KEY_{i}" for i in range(2, 9)] + ["GEMINI_API_KEYS"]
+    try:
+        from kaggle_secrets import UserSecretsClient
+        us = UserSecretsClient()
+    except Exception:  # noqa
+        us = None
+    keys = []
+    for n in names:
+        v = None
+        try:
+            v = us.get_secret(n) if us else None
+        except Exception:  # noqa
+            v = None
+        v = v or os.environ.get(n)
+        for k in str(v or "").split(","):
+            k = k.strip()
+            if k and k not in keys:
+                keys.append(k)
+    if not keys:
+        keys = [get_api_key()]
+    return keys
+
+
+KEYS = _load_keys()
+_KEY_I = [0]
+client = genai.Client(api_key=KEYS[0])
+print(f"Gemini keys: {len(KEYS)}")
+
+
+class KeyRotated(Exception):
+    pass
+
+
+def rotate_key():
+    global client
+    _KEY_I[0] = (_KEY_I[0] + 1) % len(KEYS)
+    client = genai.Client(api_key=KEYS[_KEY_I[0]])
+    REPORT["key_rotations"] = REPORT.get("key_rotations", 0) + 1
+    print(f"  Gemini key maatrinom -> #{_KEY_I[0] + 1}/{len(KEYS)}")
+
+
+def _quota_err(e):
+    m = str(e)
+    return "429" in m or "RESOURCE_EXHAUSTED" in m or "quota" in m.lower() or "limit: 0" in m
 os.makedirs(WORK, exist_ok=True)
 os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
 
@@ -496,16 +541,25 @@ for _m in [os.environ.get("GEMINI_TEXT_MODEL"), TEXT_MODEL,
 def gen(contents, config=None, what="gemini"):
     """Text/video model-ku call. Oru model fail aana adutha model-ku maarum."""
     last = None
-    for m in TEXT_MODELS:
-        try:
-            r = retry(lambda: client.models.generate_content(
-                model=m, contents=contents, config=config), tries=4, what=f"{what}:{m}")
-            if m != TEXT_MODELS[0]:
-                print(f"  ({m} use aachu)")
-            return r
-        except Exception as e:  # noqa
-            last = e
-            print(f"  {m} work aagala, adutha model try pannuren...")
+    items = contents if isinstance(contents, list) else [contents]
+    has_file = any(not isinstance(c, str) for c in items)
+    for _rot in range(max(1, len(KEYS))):
+        for m in TEXT_MODELS:
+            try:
+                r = retry(lambda: client.models.generate_content(
+                    model=m, contents=contents, config=config), tries=4 if len(KEYS) == 1 else 2, what=f"{what}:{m}")
+                if m != TEXT_MODELS[0]:
+                    print(f"  ({m} use aachu)")
+                return r
+            except Exception as e:  # noqa
+                last = e
+                print(f"  {m} work aagala, adutha model try pannuren...")
+        if len(KEYS) > 1 and last is not None and _quota_err(last):
+            rotate_key()
+            if has_file:                         # upload panna file andha key-ku mattum sondham -> marubadi upload
+                raise KeyRotated()
+            continue
+        break
     raise RuntimeError(f"ellaa models-um fail. Kadaisi error: {str(last)[:300]}")
 
 
@@ -535,6 +589,15 @@ def parse_json(text):
 
 
 def run_clip(clip, off, chars):
+    for _ in range(max(1, len(KEYS)) * 2):
+        try:
+            return _run_clip_once(clip, off, chars)
+        except KeyRotated:
+            continue
+    raise RuntimeError("ellaa Gemini key-um quota theernthuchu")
+
+
+def _run_clip_once(clip, off, chars):
     """Oru video thundai Gemini-ku anuppi, varigalai (offset serthu) tharum."""
     f = upload_wait(clip)
     roster = ""
@@ -1199,6 +1262,9 @@ def step_script(video):
             except Exception as e:  # noqa
                 print(f"  chunk {i+1} fail (try {attempt+1}/3): {str(e)[:150]}")
                 time.sleep(5)
+        if not got and WHISPER_FALLBACK:
+            print(f"  chunk {i+1}: Gemini fail -> Whisper fallback")
+            got = whisper_fallback(clip, off, chars)
         got = got or []
         if mask0 is not None and got:
             sh_ = align_lines(got, mask0)
@@ -1208,6 +1274,7 @@ def step_script(video):
         _P(f"📝 Script எழுதுறேன் (பகுதி {i+1}/{n})", 30 + 20 * (i + 1) / n)
 
     lines.sort(key=lambda x: x["start"])
+    lines = fill_tamil_placeholders(lines)
     lines = fill_gaps(proxy, lines, chars, total)
     lines = fill_gaps(proxy, lines, chars, total)         # rendavadhu pass: innum miss aana idam irundhaa
     lines = fill_gaps(proxy, lines, chars, total)         # moonravadhu pass (Gemini limit-la miss aanavai)
@@ -1819,7 +1886,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
             kw["language"] = LANGS[lang]["code"] if OMNI_LANG.lower() in ("auto", "1", "on", "yes") else OMNI_LANG
         try:                                                 # oru character-ku oru seed -> ellaa varigalilum orey kural
             import torch
-            torch.manual_seed(sum(ord(ch) for ch in str(cid)) * 7919 % 2**31)
+            torch.manual_seed((sum(ord(ch) for ch in str(cid)) * 7919 + getattr(_TL, 'bump', 0) * 104729) % 2**31)
         except Exception:  # noqa
             pass
         if ref[1]:
@@ -1945,6 +2012,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
+    STATS.update(sped=0, asr_retry=0, shortened=0, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -1981,11 +2049,24 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         except Exception as e:  # noqa
             print(f"  line {i} TTS fail: {str(e)[:120]}")
             return i, np.zeros(int(0.1 * SR), dtype=np.float32)
+        for _k in range(ASR_RETRIES):                  # ulaRal/amaidhi/romba neelam -> vera seed-la marubadi
+            if tts_sane(audio, text) and asr_ok(audio, text, lang):
+                break
+            _TL.bump = _k + 1
+            try:
+                audio = speak(text, vname, system, ev, emo, ln["speaker"], lang)
+                STATS["asr_retry"] += 1
+            except Exception:  # noqa
+                break
+            finally:
+                _TL.bump = 0
         dur = len(audio) / SR
         cur_text = text
-        if dur > allowed * 1.25 and len(text) > 12:
+        for _pass in range(2):                         # romba neelamaa irundha 2 thadavai varai suruukki marubadi
+            if not (dur > allowed * 1.25 and len(cur_text) > 12):
+                break
             try:
-                short = shorten(text, max(0.5, allowed / dur), lang)
+                short = shorten(cur_text, max(0.45, allowed / dur * (0.9 if _pass else 1.0)), lang)
                 if lang == "ta":
                     short = colloquial(short)
                 if in_script(short, L["rng"]):
@@ -1993,8 +2074,10 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
                     ln.setdefault("short", {})[lang] = short
                     dur = len(audio) / SR
                     cur_text = short
+                    STATS["shortened"] += 1
             except Exception as e:  # noqa
                 print(f"  line {i} shorten fail: {str(e)[:100]}")
+                break
         if OMNI_FIT and dur > allowed * 1.05 and OMNI["model"] is not None:
             try:                                   # atempo (vegam-aakki) badhil: model-ae andha neram-la iyalbaa pesum
                 fit_t = max(allowed, dur / MAX_SPEEDUP)
@@ -2004,6 +2087,8 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             except Exception as e:  # noqa
                 print(f"  line {i} fit fail: {str(e)[:100]}")
         if dur > allowed:
+            if dur / allowed > 1.15:
+                STATS["sped"] += 1
             audio = speed_np(audio, min(dur / allowed, MAX_SPEEDUP))
         audio = match_loudness(audio, env, ln["start"], ln["end"])
         audio = declick(audio)
@@ -2113,6 +2198,355 @@ def keep_original_where_undubbed(track, lines, audios):
     return kept
 
 
+# ============================ QUALITY MODULE (reliability + original-dub feel) ============================
+ASR_CHECK = os.environ.get("ASR_CHECK", "1") != "0"                  # dub vari-a thirumba Whisper-la ketu text-oda othukkudhaa-nu paarkkum
+ASR_MODEL = os.environ.get("ASR_MODEL", "openai/whisper-small")
+ASR_MAX_CER = float(os.environ.get("ASR_MAX_CER", "0.75"))           # idhukku mela 'ulaRal' -> marubadi uruvaakkum
+ASR_RETRIES = int(os.environ.get("ASR_RETRIES", "2"))
+WHISPER_FALLBACK = os.environ.get("WHISPER_FALLBACK", "1") != "0"    # Gemini script fail aanaa Whisper-la mattum
+
+SPEAKER_MERGE = os.environ.get("SPEAKER_MERGE", "1") != "0"          # orey aalukku Gemini vera vera ID kudutha merge
+SPEAKER_MERGE_THR = float(os.environ.get("SPEAKER_MERGE_THR", "0.68"))
+ROOM_MATCH = os.environ.get("ROOM_MATCH", "1") != "0"                # asal kural-oda EQ + echo-vai dub kural-ku poduradhu
+ROOM_MAX_WET = float(os.environ.get("ROOM_MAX_WET", "0.12"))
+EQ_MAX_DB = float(os.environ.get("EQ_MAX_DB", "4"))
+LOUDNORM = os.environ.get("LOUDNORM", "1") != "0"                    # final mix loudness = asal video loudness
+_TL = threading.local()
+_asr_lock = threading.Lock()
+_ASR = {"pipe": None, "bad": False}
+_ROOM = {}
+REPORT = {}
+
+
+def free_gpu():
+    import gc
+    gc.collect()
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:  # noqa
+        pass
+
+
+def _asr_pipe():
+    if _ASR["bad"]:
+        return None
+    if _ASR["pipe"] is None:
+        try:
+            import torch
+            from transformers import pipeline
+            if not torch.cuda.is_available():
+                raise RuntimeError("GPU illa -> ASR check off")
+            _ASR["pipe"] = pipeline("automatic-speech-recognition", model=ASR_MODEL, device=0,
+                                    torch_dtype=torch.float16)
+            print(f"  ASR model ready: {ASR_MODEL}")
+        except Exception as e:  # noqa
+            print("  ASR model load fail (check off):", str(e)[:150])
+            _ASR["bad"] = True
+            return None
+    return _ASR["pipe"]
+
+
+def _asr_run(y16, lang_name, timestamps=False):
+    pipe = _asr_pipe()
+    if pipe is None:
+        return None
+    with _asr_lock:
+        return pipe({"raw": y16.astype(np.float32), "sampling_rate": 16000}, chunk_length_s=30,
+                    generate_kwargs={"language": lang_name, "task": "transcribe"},
+                    return_timestamps=timestamps)
+
+
+def _to16k(x):
+    from math import gcd
+    from scipy.signal import resample_poly
+    g = gcd(16000, SR)
+    return resample_poly(x, 16000 // g, SR // g).astype(np.float32)
+
+
+def _norm_chars(t):
+    import unicodedata
+    return "".join(ch.lower() for ch in str(t) if ch.isalnum() or unicodedata.category(ch).startswith("M"))
+
+
+def _cer(ref, hyp):
+    a, b = _norm_chars(ref), _norm_chars(hyp)
+    if not a:
+        return 0.0
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        prev = cur
+    return prev[-1] / len(a)
+
+
+def tts_sane(audio, text):
+    """Dependency-illaadha sari paarppu: romba kuttiyaa/neelamaa/amaidhiyaa irundha = ulaRal."""
+    n = len(_norm_chars(text))
+    if n < 4:
+        return True
+    dur = len(audio) / SR
+    if float(np.sqrt((audio.astype(np.float32) ** 2).mean() + 1e-12)) < 0.003:
+        return False
+    return 0.25 * n / 14.0 <= dur <= max(2.5, 4.0 * n / 6.0)
+
+
+def asr_ok(audio, text, lang):
+    """True = nalla irukku (alladhu check seiya mudiyala)."""
+    if not ASR_CHECK or len(_norm_chars(text)) < 8:
+        return True
+    try:
+        out = _asr_run(_to16k(audio), LANGS[lang]["name"].lower())
+    except Exception as e:  # noqa
+        print("  ASR check error:", str(e)[:100])
+        return True
+    if out is None:
+        return True
+    return _cer(text, out.get("text", "")) <= ASR_MAX_CER
+
+
+def whisper_fallback(clip, off, chars):
+    """Gemini script fail aana chunk-ku: Whisper-la English text + neram eduththu varigal uruvaakkum (speaker = W1)."""
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-i", clip, "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+                           capture_output=True)
+        y = np.frombuffer(r.stdout, dtype=np.float32)
+        out = _asr_run(y, "english", timestamps=True)
+        if not out:
+            return []
+        chars.setdefault("W1", {"id": "W1", "gender": "male", "age": "adult", "pitch": "mid", "tone": "neutral", "look": ""})
+        res = []
+        for ck in out.get("chunks", []):
+            t = str(ck.get("text", "")).strip()
+            s_, e_ = (ck.get("timestamp") or (None, None))
+            if not t or s_ is None:
+                continue
+            e_ = e_ if e_ is not None else s_ + 2.0
+            if e_ <= s_:
+                continue
+            res.append({"start": round(off + s_, 2), "end": round(off + e_, 2), "speaker": "W1", "original": t,
+                        "english": t, "tamil": "[[TR]]", "to": "", "scene": "", "emotion": "neutral"})
+        print(f"  Whisper fallback: {len(res)} varigal")
+        REPORT["whisper_lines"] = REPORT.get("whisper_lines", 0) + len(res)
+        return res
+    except Exception as e:  # noqa
+        print("  Whisper fallback fail:", str(e)[:150])
+        return []
+
+
+def fill_tamil_placeholders(lines):
+    """[[TR]] varigalai Gemini-la pechu-Tamil-aa maathum. Mudiyalana andha varigalai neekkidum (ulaRal vara koodaadhu)."""
+    todo = [l for l in lines if l.get("tamil") == "[[TR]]"]
+    if not todo:
+        return lines
+    for k in range(0, len(todo), 40):
+        part = todo[k:k + 40]
+        items = [{"id": i, "en": l["english"], "sec": round(l["end"] - l["start"], 1)} for i, l in enumerate(part)]
+        prompt = ("Translate each English line into natural spoken Tamil (Tamil script only, movie-dub style, short and "
+                  "speakable in about 'sec' seconds). Return ONLY JSON: {\"lines\":[{\"id\":0,\"tamil\":\"...\"}]}\n\n"
+                  + json.dumps(items, ensure_ascii=False))
+        try:
+            r = gen(prompt, types.GenerateContentConfig(response_mime_type="application/json", temperature=0.4), what="fb-translate")
+            for it in parse_json(r.text).get("lines", []):
+                if 0 <= int(it["id"]) < len(part) and str(it.get("tamil", "")).strip():
+                    part[int(it["id"])]["tamil"] = str(it["tamil"]).strip()
+        except Exception as e:  # noqa
+            print("  fallback translate fail:", str(e)[:120])
+    before = len(lines)
+    lines = [l for l in lines if l.get("tamil") != "[[TR]]"]
+    if before != len(lines):
+        print(f"  {before - len(lines)} fallback varigal mozhipeyarkka mudiyala -> neekkapattana")
+    return lines
+
+
+def _read_mono(path, sr):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], capture_output=True)
+    return np.frombuffer(r.stdout, dtype=np.float32)
+
+
+def merge_similar_speakers(script):
+    """Orey aalukku Gemini vera vera ID kuduththiruntha (kural maara kaaranam) -> ECAPA speaker embedding-la kandupidichu merge."""
+    if not SPEAKER_MERGE or script.get("merged_done"):
+        return 0
+    voc = os.path.join(WORK, "vocals.wav")
+    chars, lines = script["characters"], script["lines"]
+    if len(chars) < 2 or not os.path.exists(voc):
+        return 0
+    merged = 0
+    try:
+        import torch
+        try:
+            from speechbrain.inference.speaker import EncoderClassifier
+        except ImportError:
+            from speechbrain.pretrained import EncoderClassifier
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        clf = EncoderClassifier.from_hparams(source="speechbrain/spkrec-ecapa-voxceleb",
+                                             savedir=os.path.join(WORK, "spk_ecapa"), run_opts={"device": dev})
+        y = _read_mono(voc, 16000)
+        by = {}
+        for ln in lines:
+            by.setdefault(ln["speaker"], []).append(ln)
+        embs = {}
+        for cid, ls_ in by.items():
+            segs = sorted([l for l in ls_ if l["end"] - l["start"] >= 1.5], key=lambda l: l["start"] - l["end"])[:8]
+            vs = []
+            for l in segs:
+                a = y[int(l["start"] * 16000): int(l["end"] * 16000)][:16000 * 12]
+                if len(a) < 16000:
+                    continue
+                with torch.no_grad():
+                    e = clf.encode_batch(torch.from_numpy(a).unsqueeze(0).to(dev)).squeeze().cpu().numpy()
+                vs.append(e / (np.linalg.norm(e) + 1e-9))
+            if vs:
+                m = np.mean(vs, 0)
+                embs[cid] = m / (np.linalg.norm(m) + 1e-9)
+        order = sorted(embs, key=lambda c: -len(by[c]))
+        reps, mapping = [], {}
+
+        def overlap(c1_lines, c2_lines):
+            tot = 0.0
+            for a_ in c1_lines:
+                for b_ in c2_lines:
+                    tot += max(0.0, min(a_["end"], b_["end"]) - max(a_["start"], b_["start"]))
+                    if tot > 0.3:
+                        return tot
+            return tot
+        members = {}
+        for cid in order:
+            best, bs = None, SPEAKER_MERGE_THR
+            for rep in reps:
+                if chars.get(rep, {}).get("gender") != chars.get(cid, {}).get("gender"):
+                    continue
+                sc = float(np.dot(embs[rep], embs[cid]))
+                if sc >= bs and overlap(members[rep], by[cid]) <= 0.3:
+                    best, bs = rep, sc
+            if best is None:
+                reps.append(cid)
+                members[cid] = list(by[cid])
+            else:
+                mapping[cid] = best
+                members[best] += by[cid]
+                print(f"  speaker merge: {cid} -> {best} (similarity {bs:.2f})")
+        for ln in lines:
+            if ln["speaker"] in mapping:
+                ln["speaker"] = mapping[ln["speaker"]]
+        for cid in mapping:
+            chars.pop(cid, None)
+        merged = len(mapping)
+        del clf
+        free_gpu()
+    except Exception as e:  # noqa
+        print("  speaker merge skip:", str(e)[:150])
+        return 0
+    script["merged_done"] = True
+    try:
+        json.dump(script, open(os.path.join(WORK, "script.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    except Exception:  # noqa
+        pass
+    return merged
+
+
+def _band_db(x, n_fft=2048, nfr=3000):
+    """Active frames-oda sarasari spectrum (dB) - 64 log-band."""
+    n = (len(x) - n_fft) // (n_fft // 2)
+    if n < 10:
+        return None
+    idx = np.arange(n) * (n_fft // 2)
+    win = np.hanning(n_fft).astype(np.float32)
+    rms = np.array([np.sqrt((x[i:i + n_fft] ** 2).mean()) for i in idx[:: max(1, n // 6000)]])
+    thr = max(0.004, 0.25 * float(np.median(rms[rms > 0.002])) if (rms > 0.002).any() else 0.004)
+    sel = [i for i in idx[:: max(1, n // nfr)] if np.sqrt((x[i:i + n_fft] ** 2).mean()) > thr]
+    if len(sel) < 10:
+        return None
+    ps = np.mean([np.abs(np.fft.rfft(x[i:i + n_fft] * win)) ** 2 for i in sel], axis=0)
+    f = np.fft.rfftfreq(n_fft, 1.0 / SR)
+    edges = np.geomspace(80, min(10000, SR / 2 - 100), 65)
+    out = []
+    for lo, hi in zip(edges[:-1], edges[1:]):
+        m = (f >= lo) & (f < hi)
+        out.append(10 * np.log10(ps[m].mean() + 1e-12) if m.any() else np.nan)
+    return edges, np.array(out)
+
+
+def room_match(track):
+    """Dub kural-ku asal kural-oda EQ + echo (room) poduradhu - 'ootla/oorla pesura' maadhiri, studio-la pesina maadhiri alla."""
+    if not ROOM_MATCH:
+        return track
+    voc = os.path.join(WORK, "vocals.wav")
+    if not os.path.exists(voc) or float(np.abs(track).max()) < 1e-4:
+        return track
+    try:
+        from scipy.signal import firwin2, oaconvolve, lfilter
+        if "p" not in _ROOM:
+            vx = _read_mono(voc, SR)
+            segs = speech_segments(speech_mask(voc))
+            mask = np.zeros(len(vx), dtype=bool)
+            for s_, e_ in segs:
+                mask[int(s_ * SR): int(e_ * SR)] = True
+            _ROOM["vx"], _ROOM["mask"] = vx, mask
+            drops = []
+            for i, (s_, e_) in enumerate(segs):
+                nxt = segs[i + 1][0] if i + 1 < len(segs) else 1e9
+                if nxt - e_ < 0.45 or e_ - s_ < 0.6:
+                    continue
+                a = vx[int((e_ - 0.15) * SR): int(e_ * SR)]
+                b = vx[int((e_ + 0.08) * SR): int((e_ + 0.28) * SR)]
+                if len(a) < 100 or len(b) < 100:
+                    continue
+                drops.append(20 * np.log10((np.sqrt((b ** 2).mean()) + 1e-9) / (np.sqrt((a ** 2).mean()) + 1e-9)))
+            med = float(np.median(drops)) if len(drops) >= 8 else None
+            wet = 0.0 if med is None else float(np.clip((med + 42.0) / 28.0, 0.0, 1.0)) * ROOM_MAX_WET
+            _ROOM["p"] = {"med": med, "wet": wet}
+        p = _ROOM["p"]
+        ob = _band_db(_ROOM["vx"][_ROOM["mask"]])
+        db = _band_db(track)
+        note = []
+        if ob is not None and db is not None:
+            edges, o = ob
+            _, d = db
+            diff = o - d
+            diff = diff - np.nanmean(diff)
+            diff = np.nan_to_num(np.clip(diff, -EQ_MAX_DB, EQ_MAX_DB)) * 0.6
+            centers = np.sqrt(edges[:-1] * edges[1:])
+            fr = np.concatenate([[0.0], centers, [min(12000.0, SR / 2 - 50), SR / 2]])
+            gn = np.concatenate([[diff[0]], diff, [0.0, 0.0]])
+            h = firwin2(1025, fr / (SR / 2), 10 ** (gn / 20.0))
+            track = oaconvolve(track, h, mode="same").astype(np.float32)
+            note.append(f"EQ +-{float(np.abs(diff).max()):.1f}dB")
+        if p["wet"] > 0.01:
+            rt = 0.2 + 0.5 * p["wet"] / max(ROOM_MAX_WET, 1e-6)
+            n = int(rt * SR)
+            t = np.arange(n) / SR
+            rng = np.random.default_rng(7)
+            h = rng.standard_normal(n) * np.exp(-6.9 * t / rt)
+            h = lfilter([0.3], [1, -0.7], h)
+            h = np.concatenate([np.zeros(int(0.012 * SR)), h])
+            h /= (np.sqrt((h ** 2).sum()) + 1e-9)
+            wetsig = oaconvolve(track, h.astype(np.float32), mode="full")[: len(track)]
+            track = (track + p["wet"] * wetsig).astype(np.float32)
+            note.append(f"echo wet {p['wet']:.2f} rt {rt:.2f}s")
+        if note:
+            REPORT["room"] = ", ".join(note)
+            print("  room match:", REPORT["room"])
+    except Exception as e:  # noqa
+        print("  room match skip:", str(e)[:150])
+    return track
+
+
+def measure_lufs(video):
+    try:
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", video, "-map", "0:a:0", "-af", "ebur128=peak=true",
+                            "-f", "null", "-"], capture_output=True, text=True)
+        m = re.findall(r"I:\s+(-?\d+\.\d+)\s+LUFS", r.stderr)
+        if m:
+            return float(m[-1])
+    except Exception as e:  # noqa
+        print("  lufs measure fail:", str(e)[:100])
+    return None
+
+
 AUDIO_PLAN = {}
 
 
@@ -2187,6 +2621,7 @@ def mix_language(total, bgm, lines, audios, lang):
         e = min(len(track), s + len(a))
         if s < len(track) and e > s:
             track[s:e] += a[: e - s]
+    track = room_match(track)                              # asal kural-oda EQ + echo (dub kural mattum)
     STATS["orig_kept"] = keep_original_where_undubbed(track, lines, audios)
     peak = np.abs(track).max()
     if peak > 1.0:
@@ -2196,7 +2631,7 @@ def mix_language(total, bgm, lines, audios, lang):
     out = os.path.join(WORK, f"mix_{lang}.mka")
     plan = AUDIO_PLAN.get("plan") or _default_plan()
 
-    def build(pl):
+    def build(pl, tail_filter=None, out_path=None, null=False):
         sr, ch = pl["sr"], pl["ch"]
         if ch == 6:      # 5.1: dub -> center (FC), BGM -> L/R + konjam surround
             lay = "pan=5.1|c0=c0+0.25*c2|c1=c1+0.25*c2|c2=c2|c3=0*c0|c4=0.4*c0|c5=0.4*c1"
@@ -2204,14 +2639,43 @@ def mix_language(total, bgm, lines, audios, lang):
             lay = "pan=mono|c0=0.5*c0+0.5*c1+c2"
         else:
             lay = "pan=stereo|c0=c0+c2|c1=c1+c2"
+        tail = tail_filter if tail_filter is not None else f"alimiter=limit=0.95"
         fc = (f"[0:a]aformat=channel_layouts=stereo,aresample={sr},volume={BGM_VOLUME}[b];"
               f"[1:a]aformat=channel_layouts=mono,aresample={sr},volume={VOICE_VOLUME}[d];"
-              f"[b][d]join=inputs=2:channel_layout=FL+FR+FC:map=0.0-FL|0.1-FR|1.0-FC,{lay},alimiter=limit=0.95,apad[a]")
+              f"[b][d]join=inputs=2:channel_layout=FL+FR+FC:map=0.0-FL|0.1-FR|1.0-FC,{lay},{tail}[a]")
+        if null:
+            return (f'ffmpeg -hide_banner -nostats -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
+                    f'-t {total:.3f} -f null -')
         br = f"-b:a {pl['br']}k " if pl.get("br") else ""
+        dn = ""
+        if pl["enc"] in ("ac3", "eac3"):
+            dn = f"-dialnorm {int(np.clip(round(AUDIO_PLAN.get('lufs') or -27), -31, -1))} "
         return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
-                f'-c:a {pl["enc"]} -strict -2 {br}-ar {sr} -t {total:.3f} "{out}"')
+                f'-c:a {pl["enc"]} -strict -2 {br}{dn}-ar {sr} -t {total:.3f} "{out}"')
 
-    r = sh(build(plan), check=False)
+    tail_final = None
+    lufs = AUDIO_PLAN.get("lufs")
+    if LOUDNORM and lufs is not None:
+        try:                                               # 2-pass loudnorm: final mix loudness = asal video loudness
+            tgt = float(np.clip(lufs, -31.0, -14.0))
+            base = f"loudnorm=I={tgt:.1f}:TP=-1.5:LRA=14"
+            r1 = subprocess.run(build(plan, tail_filter=base + ":print_format=json", null=True), shell=True,
+                                capture_output=True, text=True)
+            m = re.findall(r"\{[^{}]*\"input_i\"[^{}]*\}", r1.stderr, flags=re.S)
+            if m:
+                j = json.loads(m[-1])
+                tail_final = (f"{base}:measured_I={j['input_i']}:measured_TP={j['input_tp']}:measured_LRA={j['input_lra']}:"
+                              f"measured_thresh={j['input_thresh']}:offset={j['target_offset']}:linear=true,"
+                              f"aresample={plan['sr']},alimiter=limit=0.95")
+                REPORT["loudnorm"] = f"{tgt:.1f} LUFS (mix {float(j['input_i']):.1f} -> {tgt:.1f})"
+        except Exception as e:  # noqa
+            print("  loudnorm skip:", str(e)[:120])
+            tail_final = None
+
+    r = sh(build(plan, tail_filter=tail_final), check=False)
+    if r.returncode != 0 and tail_final:        # loudnorm-la prachanai -> adhu illaama marubadi
+        print("  loudnorm encode fail -> without loudnorm:", r.stderr[-150:])
+        r = sh(build(plan), check=False)
     if r.returncode != 0:                      # andha codec-la encode aagala -> AAC fallback (same channels)
         print(f"  {plan['enc']} encode fail -> AAC fallback:", r.stderr[-200:])
         fb = dict(plan, enc="aac", br=384 if plan["ch"] == 6 else (96 if plan["ch"] == 1 else 192), sr=48000)
@@ -2266,14 +2730,23 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
     os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
     total = duration(video)
     AUDIO_PLAN["plan"] = plan_audio(video)
+    REPORT.clear()
+    AUDIO_PLAN["lufs"] = measure_lufs(video) if LOUDNORM else None
+    if AUDIO_PLAN["lufs"] is not None:
+        print(f"  asal video loudness: {AUDIO_PLAN['lufs']:.1f} LUFS")
     _P(f"Video: {total/60:.1f} நிமிடம். BGM பிரிக்கிறேன்...", 10)
     bgm = step_bgm(video)
+    free_gpu()                                         # demucs memory vidudhalai (neelamaana video-ku OmniVoice-ku idam)
     check_cancel()
     _P("📝 Script எழுதுறேன் (யார் என்ன பேசுறாங்க + நேரம்)...", 30)
     script = step_script(video)
     if "ta" in langs and not script.get("tamil_done"):
         _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
         finish_tamil(script)
+    n_merged = merge_similar_speakers(script)
+    if n_merged:
+        REPORT["merged"] = n_merged
+        progress(f"👥 {n_merged} duplicate characters-a ore aalaa merge pannitten (kural maaraadhu).")
     ls = script["lines"]
     voc_ = os.path.join(WORK, "vocals.wav")
     if script.get("external") and ls and os.path.exists(voc_):
@@ -2307,6 +2780,24 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if STATS.get("undubbed"):
             progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
                      f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
+        rep_ = [f"📊 {L['native']} report: {STATS.get('lines_total', 0)} வரிகள்"]
+        if STATS.get("sped"):
+            rep_.append(f"{STATS['sped']} வரிகள் வேகப்படுத்தப்பட்டன")
+        if STATS.get("shortened"):
+            rep_.append(f"{STATS['shortened']} சுருக்கப்பட்டன")
+        if STATS.get("asr_retry"):
+            rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
+        if REPORT.get("merged"):
+            rep_.append(f"{REPORT['merged']} characters merge")
+        if REPORT.get("whisper_lines"):
+            rep_.append(f"{REPORT['whisper_lines']} வரிகள் Whisper fallback")
+        if REPORT.get("key_rotations"):
+            rep_.append(f"Gemini key {REPORT['key_rotations']} முறை மாறியது")
+        if REPORT.get("room"):
+            rep_.append(f"room: {REPORT['room']}")
+        if REPORT.get("loudnorm"):
+            rep_.append(f"loudness: {REPORT['loudnorm']}")
+        progress(" | ".join(rep_))
         if STATS.get("orig_kept"):
             progress(f"ℹ️ {L['native']}: {STATS['orig_kept']} இடங்கள்ல சின்ன அசல் சத்தங்கள் (மூச்சு, முனகல், கத்தல்) சேர்த்தேன்.")
     _P("🎬 எல்லாத்தையும் ஒரே வீடியோவில் சேர்க்கிறேன்...", 94)
