@@ -2683,6 +2683,57 @@ def mix_language(total, bgm, lines, audios, lang):
     return out
 
 
+SUBTITLES = os.environ.get("SUBTITLES", "1") != "0"                 # dub pesura text-a soft subtitle track-aa serkkum
+SUBS = {}
+
+
+def _srt_time(t):
+    t = max(0.0, t)
+    h, rem = divmod(int(t * 1000), 3600000)
+    m, rem = divmod(rem, 60000)
+    sec, ms = divmod(rem, 1000)
+    return f"{h:02d}:{m:02d}:{sec:02d},{ms:03d}"
+
+
+def _wrap_sub(text, width=38):
+    words, out, cur = str(text).split(), [], ""
+    for w in words:
+        if cur and len(cur) + 1 + len(w) > width:
+            out.append(cur)
+            cur = w
+        else:
+            cur = (cur + " " + w).strip()
+    if cur:
+        out.append(cur)
+    if len(out) > 2:                                       # 2 vari-ku mela vendaam -> rendaa samamaa pirikkum
+        half = (len(words) + 1) // 2
+        out = [" ".join(words[:half]), " ".join(words[half:])]
+    return "\n".join(out)
+
+
+def write_srt(lines, texts, audios, lang):
+    """Dub-la pesura text-a (suruukkina vari irundhaa adhu) .srt file-aa ezhuthum. Neram = dub kural neram."""
+    path = os.path.join(WORK, f"sub_{lang}.srt")
+    items = []
+    for i, ln in enumerate(lines):
+        a = audios[i] if i < len(audios) else None
+        txt = (ln.get("short", {}) or {}).get(lang) or (texts[i] if i < len(texts) else "")
+        txt = str(txt).strip()
+        if not txt or a is None or len(a) < int(0.2 * SR):
+            continue                                       # dub kural illaadha vari-ku subtitle-um illa
+        st = ln["start"]
+        en = max(ln["end"], st + len(a) / SR)
+        items.append([st, en, txt])
+    for k in range(len(items) - 1):                        # adutha vari-oda overlap aagaadhu
+        if items[k][1] > items[k + 1][0] - 0.04:
+            items[k][1] = max(items[k][0] + 0.5, items[k + 1][0] - 0.04)
+    with open(path, "w", encoding="utf-8") as f:
+        for n, (st, en, txt) in enumerate(items, 1):
+            f.write(f"{n}\n{_srt_time(st)} --> {_srt_time(max(en, st + 0.8))}\n{_wrap_sub(txt)}\n\n")
+    print(f"  subtitle: {len(items)} vari -> {path}")
+    return path
+
+
 def mux_all(video, mixes, fmt):
     """Ellaa mozhi audio track-aiyum ORE video file-la serkkum (thaniththaniyaa varaadhu)."""
     check_cancel()
@@ -2690,6 +2741,10 @@ def mux_all(video, mixes, fmt):
     n = len(mixes)
     inputs = f'-i "{video}" ' + "".join(f'-i "{p}" ' for _, p in mixes)
     maps = "-map 0:v:0 " + "".join(f"-map {k + 1}:a " for k in range(n))
+    sub_list = [(l_, SUBS[l_]) for l_, _ in mixes if SUBS.get(l_) and os.path.exists(SUBS[l_])] if SUBTITLES else []
+    for j, (_, sp) in enumerate(sub_list):                      # subtitle track-gal (ovvoru mozhikkum onnu)
+        inputs += f'-i "{sp}" '
+        maps += f"-map {n + 1 + j}:0 "
     orig_t = is_mkv and ORIG_TRACK
     if orig_t:
         maps += "-map 0:a:0? "                      # asal audio kadaisi track-aa (ORIG_TRACK=1 mattum)
@@ -2701,12 +2756,18 @@ def mux_all(video, mixes, fmt):
         meta += f'-metadata:s:a:{n} language=und -metadata:s:a:{n} title="Original" '
     disp = "-disposition:a:0 default " + "".join(
         f"-disposition:a:{k} 0 " for k in range(1, n + (1 if orig_t else 0)))
+    sub_codec = ""
+    if sub_list:
+        sub_codec = f"-c:s {'srt' if is_mkv else 'mov_text'} "
+        for j, (l_, _) in enumerate(sub_list):
+            meta += f'-metadata:s:s:{j} language={LANGS[l_]["tag"]} -metadata:s:s:{j} title="{LANGS[l_]["name"]}" '
+        disp += "".join(f"-disposition:s:{j} 0 " for j in range(len(sub_list)))
     tail = "" if is_mkv else "-movflags +faststart "
     out = f'"{OUTPUT_VIDEO}"'
-    r = sh(f"ffmpeg -y {inputs}{maps}-c copy {meta}{disp}{tail}{out}", check=False)
+    r = sh(f"ffmpeg -y {inputs}{maps}-c copy {sub_codec}{meta}{disp}{tail}{out}", check=False)
     if r.returncode != 0:                           # video codec container-ku set aagala -> re-encode
         print("  copy fail, video-va re-encode pannuren:", r.stderr[-200:])
-        sh(f"ffmpeg -y {inputs}{maps}-c:v libx264 -preset veryfast -crf 20 -c:a copy {meta}{disp}{tail}{out}")
+        sh(f"ffmpeg -y {inputs}{maps}-c:v libx264 -preset veryfast -crf 20 -c:a copy {sub_codec}{meta}{disp}{tail}{out}")
     print(f"\nMudinjadhu -> {OUTPUT_VIDEO}")
 
 
@@ -2731,6 +2792,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
     total = duration(video)
     AUDIO_PLAN["plan"] = plan_audio(video)
     REPORT.clear()
+    SUBS.clear()
     AUDIO_PLAN["lufs"] = measure_lufs(video) if LOUDNORM else None
     if AUDIO_PLAN["lufs"] is not None:
         print(f"  asal video loudness: {AUDIO_PLAN['lufs']:.1f} LUFS")
@@ -2770,6 +2832,11 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         _P(f"🌐 {L['native']} மொழிபெயர்க்கிறேன்...", p0)
         texts = step_translate(script, lang)
         audios = step_tts(script, texts, lang, p0, p1)
+        if SUBTITLES:
+            try:
+                SUBS[lang] = write_srt(script["lines"], texts, audios, lang)
+            except Exception as e:  # noqa
+                print("  subtitle fail:", str(e)[:120])
         if STATS["tts_failed"]:
             progress(f"⚠️ {L['native']}: {STATS['tts_failed']} வரிகளுக்கு குரல் வரல (TTS/Gemini limit). அந்த இடங்கள்ல அமைதி. மறுபடி அனுப்பிப் பாருங்க.")
         if STATS.get("untranslated"):
