@@ -47,3 +47,11 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - `OMNI_LANG` default இப்போ `auto` -> தெலுங்கு/மலையாளம்/கன்னடம்/ஹிந்தி சரியான உச்சரிப்புல வரும்
 - இன்னும் சுத்தமா வேணும்னா `BGM_MODEL=htdemucs_ft` (4 மடங்கு நேரம்)
 - **பழைய work folder-ஐ delete பண்ணிட்டு ஓட்டுங்க** (பழைய BGM cache-ல கசிவு இருக்கும்)
+
+## ✅ Click / kural-maatram / codec fix (latest)
+- **Click ("க்ளீச்") fix**: ovvoru dub vari mudivulayum varra thaniyaa burst-a (80ms silence-ku piragu varra chinna sathathai) vettum; mudivula 120ms cosine fade, arambathula 12ms fade, DC/rumble neekkum. Munnaadi `declick` peak-normalize panni `match_loudness`-a azhichchudum - ippo adhu illa.
+- Adutha vari aarambikkum podhu munnaadi vari 0.35s-kku mela overlap aanaa mella fade-out aagum (rendu per ore neram pesura gliche varaadhu).
+- **Kural maaradhu fix**: `OMNI_EMO_REF=0` (default) -> ovvoru character-kum ORE reference clip. Munnaadi emotion-ku oru clip use pannadhaal angry/sad varigalil vera kural vandhuchu. Emotion-wise clip vendumna `OMNI_EMO_REF=1`.
+- `STRICT_VOICE=1` (default): OmniVoice fail aanaa Gemini/edge-tts-ku maaraadhu (adhaan kural maaraikkaaranam); 6 thadavai + 3 round marubadi try pannum.
+- **Codec / bitrate match**: asal video-vin mudhal audio track-a ffprobe-la padichu: Dolby Digital Plus (eac3) -> eac3, Dolby Digital (ac3) -> ac3, AAC -> aac, same bitrate (AC-3 max 640k), same sample rate, same channels (5.1 na dub center-la, BGM L/R + surround). DTS/TrueHD/FLAC -> AC3 (5.1) alladhu AAC (stereo).
+- **Pazhaya `work/tts` folder-a delete pannitu odunga** (pazhaya cache-la click irukkum).
