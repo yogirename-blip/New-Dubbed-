@@ -71,3 +71,7 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - **Neelamaana vari**: 2 thadavai suruukki marubadi uruvaakkum, appuram OmniVoice fit, appuram veegam.
 - **Room match** (`ROOM_MATCH=1`, `ROOM_MAX_WET=0.12`, `EQ_MAX_DB=4`): asal kural-oda EQ + echo alavai dub kural-ku poduthu.
 - **Loudness match** (`LOUDNORM=1`): asal video loudness-ku 2-pass loudnorm; AC3/EAC3-ku dialnorm set.
+
+## 📝 Subtitles + 🎭 Lip-sync (optional)
+- **Subtitle track** (`SUBTITLES=1` default): ovvoru mozhikkum dub pesura text-a soft subtitle track-aa serkkum (MKV -> SRT, MP4 -> mov_text). Dub kural illaadha vari-ku subtitle-um illa.
+- **lipsync.py** (thaniyaa, opt-in): `python lipsync.py --setup` appuram `--video --audio --start --end`. Kurukkiya close-up scene-ku mattum. Detail: file-oda mela docstring.
