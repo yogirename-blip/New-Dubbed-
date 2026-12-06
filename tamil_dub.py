@@ -1418,13 +1418,17 @@ def trim_silence(x, thr=0.01, pad=int(0.04 * SR)):
 
 
 def drop_tail_burst(x):
-    """Pechu mudinjapuram varra 'kirich' maadhiri chinna burst irundha vettidum."""
-    W = int(0.02 * SR)
+    """Pechu mudinjapuram varra 'kleech' maadhiri thaniyaa oru burst (OmniVoice/TTS artefact) irundha vettidum.
+    Veliyae ulla silence-ku piragu varum 0.45s-kku kuraivaana chinna sathathai thaan vettum (unmaiyaana vaarthai vettaadhu)."""
+    W = int(0.01 * SR)
     n = len(x) // W
-    if n < 6:
+    if n < 12:
         return x
     rms = np.sqrt((x[: n * W].reshape(n, W) ** 2).mean(axis=1))
-    thr = max(0.008, 0.06 * float(rms.max()))
+    mx = float(rms.max())
+    if mx < 1e-4:
+        return x
+    thr = max(0.004, 0.04 * mx)
     act = rms > thr
     segs, i = [], 0
     while i < n:
@@ -1432,34 +1436,78 @@ def drop_tail_burst(x):
             j = i
             while j < n and act[j]:
                 j += 1
-            segs.append((i, j))
+            segs.append([i, j])
             i = j
         else:
             i += 1
-    if len(segs) >= 2:
-        last, prev = segs[-1], segs[-2]
-        if (last[1] - last[0]) * 0.02 < 0.2 and (last[0] - prev[1]) * 0.02 >= 0.06:
-            x = x[: (prev[1] + 2) * W]
+    # 40ms-kku kuraivaana idaivelaiyai onnaa serkkum (oru vaarthai ullae vittu vittu pogum)
+    merged = []
+    for sg in segs:
+        if merged and (sg[0] - merged[-1][1]) * 0.01 < 0.04:
+            merged[-1][1] = sg[1]
+        else:
+            merged.append(sg)
+    for _ in range(2):                                   # 2 thadavai varai (rendu burst irundhaalum)
+        if len(merged) < 2:
+            break
+        last, prev = merged[-1], merged[-2]
+        l_dur = (last[1] - last[0]) * 0.01
+        gap = (last[0] - prev[1]) * 0.01
+        l_peak = float(rms[last[0]:last[1]].max())
+        # thaniyaa (gap >= 80ms), chinnadhu (< 0.45s) -> burst, alladhu mudhal pechai vida romba mella
+        if gap >= 0.08 and (l_dur < 0.45 or l_peak < 0.15 * mx):
+            x = x[: (prev[1] + 3) * W]
+            merged.pop()
+        else:
+            break
     return x
+
+
+def _hp_dc(x, fc=70.0):
+    """DC offset + romba thaazhndha rumble neekkum (clip-oda arambam/mudivula 'thump' varaadhu)."""
+    if len(x) < 64:
+        return x
+    a = float(np.exp(-2 * np.pi * fc / SR))
+    y = np.empty_like(x, dtype=np.float32)
+    # 1-pole high-pass, vectorised via scipy if available else simple loop-free fallback
+    try:
+        from scipy.signal import lfilter
+        y = lfilter([a, -a], [1.0, -a], x.astype(np.float64)).astype(np.float32)
+    except Exception:  # noqa
+        y = (x - float(np.mean(x))).astype(np.float32)
+    return y
 
 
 def declick(x):
-    """Clip-oda arambam/mudivu click-ku: tail burst vettu, DC neekki, fade, loudness samam."""
+    """Clip-oda arambam/mudivu click-ku: tail burst vettu, DC/rumble neekki, nalla neelamaana fade.
+    (Peak-normalize SEIYAADHU - match_loudness set panna sathathai maathaadhu.)"""
     if len(x) < int(0.2 * SR):
         return x
-    x = drop_tail_burst(x)
-    if len(x) < int(0.05 * SR):                 # tail burst vettina piragu romba chinnadhu -> fade vendaam
+    x = drop_tail_burst(x).astype(np.float32)
+    if len(x) < int(0.05 * SR):
         return x
-    x = x - float(np.mean(x[:int(0.01 * SR)]))
-    pk = float(np.abs(x).max())
-    if pk > 1e-4:
-        x = x * (0.8 / pk)
-    fi, fo = int(0.015 * SR), int(0.09 * SR)
-    fi, fo = min(fi, len(x) // 2), min(fo, len(x) // 2)   # clip-ai vida fade neelamaa irukka koodaadhu
+    x = _hp_dc(x)
+    # mudivu: pechu mudiyura idathula kadaisi kural vara pogum point-a kandupidichu angeyae fade (kadaisi sample-a alla)
+    W = int(0.01 * SR)
+    n = len(x) // W
+    if n >= 4:
+        rms = np.sqrt((x[: n * W].reshape(n, W) ** 2).mean(axis=1))
+        thr = max(0.003, 0.03 * float(rms.max()))
+        idx = np.where(rms > thr)[0]
+        if len(idx):
+            end_i = min(len(x), (int(idx[-1]) + 1) * W + int(0.03 * SR))
+            x = x[:end_i]
+    fi = min(int(0.012 * SR), len(x) // 4)
+    fo = min(int(0.12 * SR), len(x) // 3)
     x = x.copy()
-    x[:fi] *= np.linspace(0.0, 1.0, fi, dtype=np.float32)
-    x[-fo:] *= np.linspace(1.0, 0.0, fo, dtype=np.float32)
-    return x
+    if fi > 0:
+        x[:fi] *= (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, fi))).astype(np.float32)
+    if fo > 0:
+        x[-fo:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))).astype(np.float32)
+    pk = float(np.abs(x).max())
+    if pk > 0.97:                                       # clipping mattum thadukka (loudness maatraadhu)
+        x *= 0.97 / pk
+    return x.astype(np.float32)
 
 
 def tts_once(text, voice, system, model, use_system=True):
@@ -1548,7 +1596,7 @@ def edge_tts_np(text, ev, emotion="neutral"):
 def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     """OmniVoice -> Gemini -> edge-tts. (ethuvum fail aanaa exception)"""
     if cid is not None and OMNI["model"] is not None:
-        for _try in range(3):                      # same character voice-ae irukka: 3 thadavai try pannum
+        for _try in range(6 if STRICT_VOICE else 3):   # same character voice-ae irukka: thirumba try pannum
             try:
                 a = omni_speak(text, cid, ev, emotion, lang)
                 if a is not None:
@@ -1559,6 +1607,8 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 OMNI["fails"] += 1
                 print(f"  OmniVoice fail ({OMNI['fails']}): {str(e)[:100]}")
                 time.sleep(0.5)
+        if STRICT_VOICE and OMNI["refs"].get(cid) is not None:
+            raise RuntimeError("OmniVoice fail - kural maaraama irukka vera engine-ku pogala (marubadi try)")
         if OMNI["fails"] >= 30:                    # romba fail aanaa mattum konja neram off (voice maaruvathai thavirkka)
             OMNI["off_until"] = time.time() + 60
             OMNI["fails"] = 0
@@ -1632,6 +1682,8 @@ OMNI_PACE = os.environ.get("OMNI_PACE", "none")                # edge = Tamil TT
 OMNI_SPEED = float(os.environ.get("OMNI_SPEED", "1.0"))     # OMNI_PACE=speed na use aagum (1.0 = normal)
 OMNI_LANG = os.environ.get("OMNI_LANG", "auto")                    # "auto" -> ovvoru mozhikkum adhoda code-a sollum | "ta" pola kuduthaa adhai ellaathukkum                    # "ta" kuduthaa language-a sollum (default: sollaadhu - munnaadi mathiri)
 
+OMNI_EMO_REF = os.environ.get("OMNI_EMO_REF", "0") == "1"       # 1 -> emotion-wise vera reference clip (kural maaralaam!). Default 0 = ovvoru character-kum ORE kural
+STRICT_VOICE = os.environ.get("STRICT_VOICE", "1") != "0"        # 1 -> OmniVoice fail aanaalum Gemini/edge-ku maaraadhu (oru character = oru kural); marubadi try pannum
 OMNI_FIT = os.environ.get("OMNI_FIT", "1") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
 NLLB_FALLBACK = os.environ.get("NLLB_FALLBACK", "1") != "0"   # 1 -> Gemini mozhipeyarkka mudiyaadha varigalai offline NLLB-200 mozhipeyarkkum
@@ -1715,7 +1767,7 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
         if got:
             OMNI["refs"][cid] = got
     OMNI["refs_emo"] = {}                                    # (character, emotion) -> andha uNarchiyil pesina asal clip
-    if mask is not None:
+    if mask is not None and OMNI_EMO_REF:                    # default OFF: ovvoru emotion-kum vera clip = vera kural
         for cid in chars:
             for emo in ("angry", "shout", "sad", "scared", "happy", "whisper"):
                 best, bscore = None, 0.0
@@ -1964,7 +2016,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             if k % 10 == 0:
                 print(f"  {k+1}/{len(todo)}")
     # fail aana varigalai thaniya marubadi (cache-la illaadhavai)
-    for rnd in range(2):
+    for rnd in range(3):
         failed = [i for i in todo if not os.path.exists(wav_path(i))]
         if not failed:
             break
@@ -2056,16 +2108,77 @@ def keep_original_where_undubbed(track, lines, audios):
     return kept
 
 
+AUDIO_PLAN = {}
+
+
+def _default_plan():
+    return dict(enc="aac", codec="aac", ch=2, sr=48000, br=192)
+
+
+def plan_audio(video):
+    """Asal video-vin mudhal audio track-a (codec, bitrate, channels, sample rate) ffprobe-la padichu, dub audio-vai
+    adhey maathiri encode panna plan. Dolby Digital Plus -> eac3, Dolby Digital -> ac3, AAC -> aac."""
+    plan = _default_plan()
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                            "stream=codec_name,bit_rate,channels,sample_rate:stream_tags=BPS", "-of", "json", video],
+                           capture_output=True, text=True)
+        st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+    except Exception as e:  # noqa
+        print("  ffprobe audio fail:", str(e)[:100])
+        return plan
+    codec = (st.get("codec_name") or "aac").lower()
+    chn = int(st.get("channels") or 2)
+    ch = 6 if chn >= 6 else (1 if chn == 1 else 2)
+    try:
+        sr = int(st.get("sample_rate") or 48000)
+    except Exception:  # noqa
+        sr = 48000
+    br = 0
+    for v in (st.get("bit_rate"), (st.get("tags") or {}).get("BPS")):
+        try:
+            br = int(v) // 1000
+            if br > 0:
+                break
+        except Exception:  # noqa
+            br = 0
+    encs = {"eac3": "eac3", "ac3": "ac3", "aac": "aac", "mp3": "libmp3lame", "opus": "libopus"}
+    if codec in encs:
+        enc = encs[codec]
+    else:                                         # dts / truehd / flac / pcm ... -> nearest vaazhum codec
+        enc, codec = ("ac3", "ac3") if ch == 6 else ("aac", "aac")
+    if codec in ("ac3", "eac3", "aac") and sr not in (32000, 44100, 48000):
+        sr = 48000
+    if codec == "opus":
+        sr = 48000
+    default_br = {"eac3": 640 if ch == 6 else 192, "ac3": 640 if ch == 6 else 192,
+                  "aac": 384 if ch == 6 else (96 if ch == 1 else 192),
+                  "mp3": 192, "opus": 128 if ch != 6 else 256}[codec]
+    br = br or default_br
+    if codec == "ac3":
+        br = min(br, 640)                         # AC-3 max 640 kbps
+    br = max(br, 64)
+    plan = dict(enc=enc, codec=codec, ch=ch, sr=sr, br=br)
+    print(f"  asal audio: {codec} {chn}ch {sr}Hz ~{br}kbps -> dub audio: {enc} {ch}ch {sr}Hz {br}kbps")
+    return plan
+
+
 def mix_language(total, bgm, lines, audios, lang):
-    """Oru mozhiyin kural + BGM-a kalandhu oru audio file (m4a) aakkum. Video length-ke sariyaa irukkum."""
+    """Oru mozhiyin kural + BGM-a kalandhu oru audio file (.mka, asal codec-la) aakkum. Video length-ke sariyaa irukkum."""
     check_cancel()
     track = np.zeros(int((total + 5) * SR), dtype=np.float32)
     if SONGS and KEEP_SONGS:                                  # paattu idangal: dub varigal vendaam, asal paattu-a serkkum
         keep = [(ln, a) for ln, a in zip(lines, audios) if not _in_song(ln["start"], ln["start"] + len(a) / SR)]
         lines, audios = [k[0] for k in keep], [k[1] for k in keep]
         print(f"  paattu: {add_song_vocals(track)} idathula asal paattu serthom")
-    for ln, a in zip(lines, audios):
+    for idx, (ln, a) in enumerate(zip(lines, audios)):
         s = int(ln["start"] * SR)
+        if idx + 1 < len(lines):                           # adutha vari aarambikkum podhu ippo pesura kural romba overlap aanaa, mella fade-out
+            lim = int((lines[idx + 1]["start"] + 0.35 - ln["start"]) * SR)
+            if 0.3 * SR < lim < len(a):
+                a = a[:lim].copy()
+                fo = min(int(0.08 * SR), len(a) // 2)
+                a[-fo:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))).astype(np.float32)
         e = min(len(track), s + len(a))
         if s < len(track) and e > s:
             track[s:e] += a[: e - s]
@@ -2075,19 +2188,29 @@ def mix_language(total, bgm, lines, audios, lang):
         track /= peak
     dub_wav = os.path.join(WORK, f"dub_track_{lang}.wav")
     write_wav(dub_wav, track)
-    out = os.path.join(WORK, f"mix_{lang}.m4a")
+    out = os.path.join(WORK, f"mix_{lang}.mka")
+    plan = AUDIO_PLAN.get("plan") or _default_plan()
 
-    def build(norm):
-        n = ":normalize=0" if norm else ""
-        fc = (f"[0:a]volume={BGM_VOLUME}[b];[1:a]aresample=44100,volume={VOICE_VOLUME}[d];"
-              f"[b][d]amix=inputs=2:duration=first:dropout_transition=0{n}[m];"
-              f"[m]alimiter=limit=0.95,apad[a]")
+    def build(pl):
+        sr, ch = pl["sr"], pl["ch"]
+        if ch == 6:      # 5.1: dub -> center (FC), BGM -> L/R + konjam surround
+            lay = "pan=5.1|c0=c0+0.25*c2|c1=c1+0.25*c2|c2=c2|c3=0*c0|c4=0.4*c0|c5=0.4*c1"
+        elif ch == 1:
+            lay = "pan=mono|c0=0.5*c0+0.5*c1+c2"
+        else:
+            lay = "pan=stereo|c0=c0+c2|c1=c1+c2"
+        fc = (f"[0:a]aformat=channel_layouts=stereo,aresample={sr},volume={BGM_VOLUME}[b];"
+              f"[1:a]aformat=channel_layouts=mono,aresample={sr},volume={VOICE_VOLUME}[d];"
+              f"[b][d]join=inputs=2:channel_layout=FL+FR+FC:map=0.0-FL|0.1-FR|1.0-FC,{lay},alimiter=limit=0.95,apad[a]")
+        br = f"-b:a {pl['br']}k " if pl.get("br") else ""
         return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
-                f'-c:a aac -b:a 192k -ar 44100 -ac 2 -t {total:.3f} "{out}"')
+                f'-c:a {pl["enc"]} -strict -2 {br}-ar {sr} -t {total:.3f} "{out}"')
 
-    r = sh(build(True), check=False)
-    if r.returncode != 0:  # pazhaya ffmpeg-la normalize illa
-        sh(build(False))
+    r = sh(build(plan), check=False)
+    if r.returncode != 0:                      # andha codec-la encode aagala -> AAC fallback (same channels)
+        print(f"  {plan['enc']} encode fail -> AAC fallback:", r.stderr[-200:])
+        fb = dict(plan, enc="aac", br=384 if plan["ch"] == 6 else (96 if plan["ch"] == 1 else 192), sr=48000)
+        sh(build(fb))
     return out
 
 
@@ -2137,6 +2260,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
     OUTPUT_VIDEO = os.path.join(job_dir, f"dubbed_{'_'.join(langs)}.{fmt}")
     os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
     total = duration(video)
+    AUDIO_PLAN["plan"] = plan_audio(video)
     _P(f"Video: {total/60:.1f} நிமிடம். BGM பிரிக்கிறேன்...", 10)
     bgm = step_bgm(video)
     check_cancel()
