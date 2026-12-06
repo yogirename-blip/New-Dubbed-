@@ -2082,7 +2082,7 @@ def mix_language(total, bgm, lines, audios, lang):
         fc = (f"[0:a]volume={BGM_VOLUME}[b];[1:a]aresample=44100,volume={VOICE_VOLUME}[d];"
               f"[b][d]amix=inputs=2:duration=first:dropout_transition=0{n}[m];"
               f"[m]alimiter=limit=0.95,apad[a]")
-return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
+        return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
                 f'-c:a aac -b:a 192k -ar 44100 -ac 2 -t {total:.3f} "{out}"')
 
     r = sh(build(True), check=False)
@@ -2188,4 +2188,3 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
 if __name__ == "__main__":
     video = find_video()
     dub(video, OUT_DIR, langs=[x for x in os.environ.get("DUB_LANGS", "ta").split(",") if x])
- 
