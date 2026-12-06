@@ -1937,7 +1937,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
     elif ref[1]:
         kw["ref_text"] = ref[1]                              # transcript illaiyaa OmniVoice thaanaaga ketkum
     best = None
-    tries = max(1, VOICE_TRIES) if (VOICE_MATCH and OMNI.get("ref_stats", {}).get(cid)) else 1
+    tries = max(1, VOICE_TRIES, VOICE_BEST_OF) if (VOICE_MATCH and OMNI.get("ref_stats", {}).get(cid)) else 1
     with _omni_lock:                                         # oru GPU model -> orey nerathula onnu
         for k in range(tries):
             try:                                             # oru character-ku oru seed -> orey kural; check fail na vera seed
@@ -1956,13 +1956,18 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
                 print("  voice_check error:", str(e)[:100])
                 score, semi, ok = 0.5, None, True
             if best is None or score > best[0]:
-                best = (score, a, semi, ok)
-            if ok:
+                best = (score, a, semi, ok, _LAST["sim"])
+            sim_ = _LAST["sim"]
+            if ok and (sim_ is None or sim_ >= VOICE_GOOD_SIM or k + 1 >= VOICE_BEST_OF):
+                break
+            if not ok and best[3] and k + 1 >= VOICE_BEST_OF:      # oru nalla candidate irukku, melum try vendaam
                 break
             STATS["voice_retry"] = STATS.get("voice_retry", 0) + 1
     if best is None:
         raise RuntimeError("OmniVoice too short")
-    _, a, semi, ok = best
+    _, a, semi, ok, bsim = best
+    if bsim is not None:
+        STATS.setdefault("sims", {}).setdefault(cid, []).append(bsim)
     if not ok and VOICE_PITCH_FIX and semi is not None and abs(semi) > VOICE_MAX_SEMI:
         # poonai / kuzhandhai pola melum uyarndha (alladhu thaazhndha) kural -> asal pitch-ku konduvaruvom
         shift = float(np.clip(-semi + (1.0 if emotion in ("shout", "angry", "scared", "happy") and semi > 0 else 0.0), -7.0, 7.0))
@@ -1977,9 +1982,13 @@ OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "1") != "0"        # 1 -> koba
 STYLE_REF_MIN_SIM = float(os.environ.get("STYLE_REF_MIN_SIM", "0.55"))
 REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
 VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
-VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.35"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
+VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.50"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
-VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "4"))             # oru varikku max seed try
+VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "6"))
+VOICE_BEST_OF  = int(os.environ.get("VOICE_BEST_OF", "3"))           # ovvoru varikkum 3 seed uruvaakki asal kural-oda adhigam othukkura (speaker similarity) thervu
+VOICE_GOOD_SIM = float(os.environ.get("VOICE_GOOD_SIM", "0.68"))     # idhukku mela sim irundhaa udane edukkum
+REF_LONG_SEC   = float(os.environ.get("REF_LONG_SEC", "8.0"))        # reference kuraindhapatcham idhu varai (neelamaana clean reference = nalla clone)
+_LAST = {"sim": None}             # oru varikku max seed try
 VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "1") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
 REF_TARGET_SEC = float(os.environ.get("REF_TARGET_SEC", "5.0"))      # reference clip kuraindhapatcham evvalavu neram irukkanum (kuttu varigalai serththu)
 _SPK = {"clf": None, "tried": False, "dev": "cpu"}
@@ -2085,6 +2094,7 @@ def voice_check(a, cid, emotion="neutral"):
         e = spk_embed(a)
         if e is not None:
             sim = float(np.dot(e, st["emb"]))
+    _LAST["sim"] = sim
     f = f0_median(a)
     if f and st.get("f0"):
         semi = 12.0 * float(np.log2(f / st["f0"]))
@@ -2158,6 +2168,22 @@ def pick_reference(cid, lines, mask, voc):
             med = (sims.sum(1) - 1.0) / (len(singles) - 1)
             idx = int(np.argmax(med + 0.02 * np.array([c[2] for c in singles])))
             best = singles[idx]
+    if len(best[0]) < int(REF_LONG_SEC * SR) and len(singles) >= 2:    # neelam kammi -> adhe kural clip-galai serththu neelamaakkum
+        try:
+            be = spk_embed(best[0])
+            parts, txt_ok, tot = [best[0]], best[1] is not None, len(best[0]) / SR
+            for c in sorted([c for c in singles if c is not best], key=lambda c: -c[2]):
+                if tot >= REF_LONG_SEC or len(parts) >= 4:
+                    break
+                ce = spk_embed(c[0])
+                if be is not None and ce is not None and float(np.dot(be, ce)) < 0.6:
+                    continue                                         # vera kural-pola irukku -> serkkaadhu
+                parts += [np.zeros(int(0.2 * SR), dtype=np.float32), c[0]]
+                tot += 0.2 + len(c[0]) / SR
+            if len(parts) > 1:
+                best = (np.concatenate(parts), None, best[2], 0)     # text OmniVoice-ae ketkum
+        except Exception as e:  # noqa
+            print("  ref lengthen skip:", str(e)[:100])
     return best
 
 
@@ -2275,7 +2301,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
-    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, lines_total=len(lines))
+    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, sims={}, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -3198,6 +3224,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
+        if STATS.get("sims"):
+            rep_.append("குரல் ஒற்றுமை: " + ", ".join(f"{c} {float(np.mean(v)):.2f}" for c, v in STATS["sims"].items()))
         if REPORT.get("verify"):
             rep_.append(f"speaker check: {REPORT['verify']}")
         if REPORT.get("whisper_lines"):
