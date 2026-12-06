@@ -1210,6 +1210,7 @@ def step_script(video):
     lines.sort(key=lambda x: x["start"])
     lines = fill_gaps(proxy, lines, chars, total)
     lines = fill_gaps(proxy, lines, chars, total)         # rendavadhu pass: innum miss aana idam irundhaa
+    lines = fill_gaps(proxy, lines, chars, total)         # moonravadhu pass (Gemini limit-la miss aanavai)
     voc = os.path.join(WORK, "vocals.wav")
     if os.path.exists(voc):
         try:
@@ -1607,7 +1608,7 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 OMNI["fails"] += 1
                 print(f"  OmniVoice fail ({OMNI['fails']}): {str(e)[:100]}")
                 time.sleep(0.5)
-        if STRICT_VOICE and OMNI["refs"].get(cid) is not None:
+        if STRICT_VOICE and not _ALLOW_FALLBACK["v"] and OMNI["refs"].get(cid) is not None:
             raise RuntimeError("OmniVoice fail - kural maaraama irukka vera engine-ku pogala (marubadi try)")
         if OMNI["fails"] >= 30:                    # romba fail aanaa mattum konja neram off (voice maaruvathai thavirkka)
             OMNI["off_until"] = time.time() + 60
@@ -1683,6 +1684,8 @@ OMNI_SPEED = float(os.environ.get("OMNI_SPEED", "1.0"))     # OMNI_PACE=speed na
 OMNI_LANG = os.environ.get("OMNI_LANG", "auto")                    # "auto" -> ovvoru mozhikkum adhoda code-a sollum | "ta" pola kuduthaa adhai ellaathukkum                    # "ta" kuduthaa language-a sollum (default: sollaadhu - munnaadi mathiri)
 
 OMNI_EMO_REF = os.environ.get("OMNI_EMO_REF", "0") == "1"       # 1 -> emotion-wise vera reference clip (kural maaralaam!). Default 0 = ovvoru character-kum ORE kural
+_ALLOW_FALLBACK = {"v": False}                                   # kadaisi marubadi round-la mattum vera engine-a anumadhikkum (line vittu pogaama irukka)
+KEEP_NONVERBAL = os.environ.get("KEEP_NONVERBAL", "1") != "0"    # 1 -> dub illaadha chinna sathangal (moochu, munangal, kathal <=0.7s) asal-a serkkum
 STRICT_VOICE = os.environ.get("STRICT_VOICE", "1") != "0"        # 1 -> OmniVoice fail aanaalum Gemini/edge-ku maaraadhu (oru character = oru kural); marubadi try pannum
 OMNI_FIT = os.environ.get("OMNI_FIT", "1") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
@@ -2016,7 +2019,8 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             if k % 10 == 0:
                 print(f"  {k+1}/{len(todo)}")
     # fail aana varigalai thaniya marubadi (cache-la illaadhavai)
-    for rnd in range(3):
+    for rnd in range(4):
+        _ALLOW_FALLBACK["v"] = (rnd == 3)                  # 3 round same kural-la try; 4-vadhu round-la vera engine (line illaama pogaadhu)
         failed = [i for i in todo if not os.path.exists(wav_path(i))]
         if not failed:
             break
@@ -2025,6 +2029,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         for i in failed:
             check_cancel()
             _, results[i] = work(i)
+    _ALLOW_FALLBACK["v"] = False
     failed = [i for i in todo if not os.path.exists(wav_path(i))]
     STATS["tts_failed"] = len(failed)
     STATS["untranslated"] = len(lines) - len(todo)
@@ -2069,7 +2074,7 @@ def keep_original_where_undubbed(track, lines, audios):
     x = None
     try:
         segs = speech_segments(speech_mask(voc))
-        if KEEP_ORIGINAL:
+        if KEEP_ORIGINAL or KEEP_NONVERBAL:
             r = subprocess.run(["ffmpeg", "-v", "error", "-i", voc, "-ac", "1", "-ar", str(SR),
                                 "-f", "s16le", "-"], capture_output=True)
             x = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
@@ -2087,7 +2092,7 @@ def keep_original_where_undubbed(track, lines, audios):
             continue
         if KEEP_SONGS and any(min(e_, b) - max(s_, a) > 0.15 for a, b in SONGS):      # paattu idam already serthachu
             continue
-        if not KEEP_ORIGINAL:
+        if not KEEP_ORIGINAL and not (KEEP_NONVERBAL and (e_ - s_) <= 0.7):
             undub += 1
             continue
         i0, i1 = int(max(0, s_ - 0.1) * SR), min(len(x), len(track), int((e_ + 0.1) * SR))
@@ -2101,8 +2106,8 @@ def keep_original_where_undubbed(track, lines, audios):
         track[i0:i1] += seg * 0.9
         kept += 1
     STATS["undubbed"] = undub
-    if KEEP_ORIGINAL:
-        print(f"  {kept} idathula dub illa -> asal kural serthom")
+    if KEEP_ORIGINAL or kept:
+        print(f"  {kept} idathula dub illa -> asal sathathai serthom; {undub} idam amaithi")
     else:
         print(f"  {undub} pesum idathula dub illa -> asal kural serkkala (amaithi)")
     return kept
@@ -2293,7 +2298,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         texts = step_translate(script, lang)
         audios = step_tts(script, texts, lang, p0, p1)
         if STATS["tts_failed"]:
-            progress(f"⚠️ {L['native']}: {STATS['tts_failed']} வரிகளுக்கு குரல் வரல (Gemini limit). மறுபடி அனுப்பிப் பாருங்க.")
+            progress(f"⚠️ {L['native']}: {STATS['tts_failed']} வரிகளுக்கு குரல் வரல (TTS/Gemini limit). அந்த இடங்கள்ல அமைதி. மறுபடி அனுப்பிப் பாருங்க.")
         if STATS.get("untranslated"):
             progress(f"⚠️ {L['native']}: {STATS['untranslated']} வரிகளை மொழிபெயர்க்க முடியல, அங்க குரல் இருக்காது (அமைதி). மறுபடி ஓட்டினா சரியாகலாம்.")
         _P(f"🎬 {L['native']} audio கலக்கிறேன்...", p1)
@@ -2303,7 +2308,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
                      f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
         if STATS.get("orig_kept"):
-            progress(f"⚠️ {L['native']}: KEEP_ORIGINAL=1 -> {STATS['orig_kept']} இடங்கள்ல அசல் குரல் சேர்த்தேன்.")
+            progress(f"ℹ️ {L['native']}: {STATS['orig_kept']} இடங்கள்ல சின்ன அசல் சத்தங்கள் (மூச்சு, முனகல், கத்தல்) சேர்த்தேன்.")
     _P("🎬 எல்லாத்தையும் ஒரே வீடியோவில் சேர்க்கிறேன்...", 94)
     mux_all(video, mixes, fmt)
     return OUTPUT_VIDEO
