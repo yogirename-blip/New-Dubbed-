@@ -75,3 +75,29 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 ## 📝 Subtitles + 🎭 Lip-sync (optional)
 - **Subtitle track** (`SUBTITLES=1` default): ovvoru mozhikkum dub pesura text-a soft subtitle track-aa serkkum (MKV -> SRT, MP4 -> mov_text). Dub kural illaadha vari-ku subtitle-um illa.
 - **lipsync.py** (thaniyaa, opt-in): `python lipsync.py --setup` appuram `--video --audio --start --end`. Kurukkiya close-up scene-ku mattum. Detail: file-oda mela docstring.
+
+## 🎯 Original-voice match + natural Tamil fix (latest)
+- **Reference clip fix**: kuttu varigal mattum pesura character-ku (<2s) munnaadi asal clip illaama generic edge-tts kural reference aagiduchu -> kural maaridhu. Ippo andha character-oda suththamaana (mathavanga overlap illaadha) kuttu varigalai serththu 5s reference aakkum. Palla clip irundha ECAPA 'medoid' clip thervu (`REF_TARGET_SEC=5`).
+- **Voice check (`VOICE_MATCH=1`)**: ovvoru dub variyum asal reference-oda speaker similarity (`VOICE_MIN_SIM=0.35`) + pitch (`VOICE_MAX_SEMI=3` semitone; shout/angry-ku +2) check pannum. Fail na vera seed-la `VOICE_TRIES=4` thadavai marubadi; innum off na pitch-a asal pitch-ku sari seyyum (`VOICE_PITCH_FIX=1`) -> 'poonai / kuzhandhai' kural pogum.
+- **Natural Tamil**: relationship-aware pronoun (kobam / equal / enemy -> நீ-form, "என்ன தொட வந்தியா?"; நீங்க elders-ku mattum), direct speech only (trailing "...என்று / அப்படின்னு" neekkum), என்னை->என்ன, வந்தீர்கள்->வந்தீங்க, each character-ku thani nadai (ellaa pennum cute-aa pesaadhu).
+- **Pazhaya `work/script.json` (`tamil_done`) + `work/tts` folder-a delete pannitu odunga**, appo dhaan புது Tamil + புது குரல் varum.
+
+## 🔧 Fix 2: asal kural reference + varigal miss
+- Reference clip thervu: neighbour speaker-oda 0.25s margin thevai illa (anime-la varigal 0.05s gap-la varum -> ellaa clip-um reject aagi generic kural vandhuchu). Ippo strict overlap mattum; clean clip illaina kooda asal kural-ae use pannum. Clip-oda 0.08s ovvoru pakkamum trim.
+- `REF_TEXT_AUTO=1`: reference-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedaadhu).
+- Generic reference vandhaa log-la `⚠️ C2: asal kural clip kidaikkala` + Telegram report-la kaattum.
+- Varadha vari: 3-vadhu try-la OmniVoice-a options (duration/language/ref_text) illaama try pannum; voice_check error vandhaalum vari vittu pogaadhu.
+- Script miss: gap detection 1.0s -> 0.5s (chinna "அப்படியா?!" maadhiri varigal).
+- Dub-aana pazhaya `work` folder-a delete pannitu odunga.
+
+## 🎭 Fix 3: yaaru pesinaan + casual group chat
+- **Speaker verify (`SPK_VERIFY=1`)**: ovvoru variyum asal vocals-la ECAPA embedding-la check; Gemini thappaa vera aal-nu sonna varigal sari aagum. Asal audio-la kural-ae illaadha (karpanai) varigal neekkapadum. Report-la "speaker check".
+- **Merge strict**: `SPEAKER_MERGE_THR` 0.68 -> 0.76; maatri maatri pesura (A,B,A,B) rendu per merge aagaadhu.
+- **Style reference (`OMNI_STYLE_REF=1`)**: kobam / sogam / happy / kathal varigalukku andha uNarchiyil asal nadigar pesina clip, aana base kural-oda sim >= `STYLE_REF_MIN_SIM` (0.55) irundha mattum. Base reference calm/casual pechu clip-a prefer pannum -> 'padikkura' maadhiri varaadhu.
+- **Neram budget**: polish prompt-ku ovvoru variyum "sec" + "max_chars" -> vari neram-ku adangum (rushed / ozhikka maadhiri irukkaadhu). Group banter style: chinna, fillers, half sentences.
+- Pazhaya `work` folder-a delete pannitu odunga.
+
+## 🎯 Fix 4: asal kural-ku innum nerukkam
+- Ovvoru variyum `VOICE_BEST_OF=3` seed uruvaakki asal kural-oda speaker similarity adhigamaa irukkura-dhai edukkum (sim >= `VOICE_GOOD_SIM` 0.68 na udane). `VOICE_MIN_SIM` 0.35 -> 0.50, `VOICE_TRIES` 6.
+- Reference clip neelam kammiyaa irundhaa adhe kural-oda vera clean clip-galai serththu `REF_LONG_SEC=8`s varai neelamaakkum.
+- Telegram report-la "குரல் ஒற்றுமை: C1 0.62, C2 0.55" (1.0 = asal kural). 0.5-kku kezhe irundhaa clone weak.
