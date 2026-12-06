@@ -4,5 +4,8 @@ google-genai
 demucs
 edge-tts
 numpy
+scipy
 soundfile
 omnivoice
+transformers
+speechbrain
