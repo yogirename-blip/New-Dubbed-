@@ -36,6 +36,15 @@ MAX_SPEEDUP  = 1.5       # Tamil vari neelamaa irundha max vegappaduthal
 TTS_WORKERS  = 3         # ore neraththil TTS call (429 vandha 1-aa kuraikkavum)
 BGM_VOLUME   = 0.9
 VOICE_VOLUME = 1.0
+# ---- Pazhaya (asal) kural-a muzhusaa edukka: pudhu settings ----
+KEEP_ORIGINAL = os.environ.get("KEEP_ORIGINAL", "0") == "1"   # 1 -> dub illaadha idathula asal kural serkkum (default 0 = asal kural VARAADHU)
+KEEP_SONGS    = os.environ.get("KEEP_SONGS", "1") != "0"      # 1 -> paattu idangalil asal paadal kural irukkum; 0 -> paattum dub
+ORIG_TRACK    = os.environ.get("ORIG_TRACK", "0") == "1"      # 1 -> MKV-la 'Original' audio track-um serkkum (default 0)
+BGM_MODEL     = os.environ.get("BGM_MODEL", "htdemucs")       # htdemucs_ft = innum suththam, aana ~4x neram
+BGM_PASSES    = max(1, int(os.environ.get("BGM_PASSES", "2")))  # 2 -> BGM-ai marubadi demucs-la odi meedhi kural kasivai neekkum
+BGM_DUCK_DB   = float(os.environ.get("BGM_DUCK_DB", "3"))     # pesura idathula BGM-a ivlo dB kuraikkum (0 = off)
+BGM_CHUNK_MIN = float(os.environ.get("BGM_CHUNK_MIN", "10"))  # neelamaana video-va ivlo nimisha thundaa pirichu demucs (RAM migum)
+ALLOW_BGM_FALLBACK = os.environ.get("ALLOW_BGM_FALLBACK", "0") == "1"  # 0 -> demucs fail na asal audio-va BGM-aa use pannaadhu, error kaattum
 SR           = 24000     # Gemini TTS output sample rate
 # ----------------------------------------------------------------------------
 
@@ -229,34 +238,142 @@ def gpu_info():
 
 
 # ----------------------------- STEP 1: BGM ----------------------------------
+def _demucs_run(inp, outdir, dev, pct_cb=None):
+    """Oru wav-a demucs (vocals / no_vocals) pirikkum. (no_vocals, vocals) path-a tharum."""
+    r = run_cancellable(f'{sys.executable} -m demucs -d {dev} --two-stems=vocals -n {BGM_MODEL} '
+                        f'-o "{outdir}" "{inp}"', on_pct=pct_cb)
+    stem = os.path.splitext(os.path.basename(inp))[0]
+    base = os.path.join(outdir, BGM_MODEL, stem)
+    nv, vv = os.path.join(base, "no_vocals.wav"), os.path.join(base, "vocals.wav")
+    if r.returncode != 0 or not os.path.exists(nv) or not os.path.exists(vv):
+        raise RuntimeError("demucs fail: " + (r.stderr or "")[-300:])
+    return nv, vv
+
+
+def _concat_wavs(parts, out):
+    if len(parts) == 1:
+        sh(f'ffmpeg -y -i "{parts[0]}" -c:a pcm_s16le -ar 44100 -ac 2 "{out}"')
+        return
+    lst = out + ".txt"
+    with open(lst, "w") as f:
+        for q in parts:
+            f.write("file '" + q.replace("'", "'\\''") + "'\n")
+    sh(f'ffmpeg -y -f concat -safe 0 -i "{lst}" -c:a pcm_s16le -ar 44100 -ac 2 "{out}"')
+
+
+def duck_bgm(bgm_in, voc_path, out_path, db):
+    """Pesura idathula BGM-a konjam kuraikkum -> meedhi irukkura asal kural kasivu kekkaadhu. (low memory, 10s block)"""
+    gain = 10 ** (-abs(db) / 20.0)
+    mask = speech_mask(voc_path).copy()
+    for s_, e_ in (SONGS if KEEP_SONGS else []):          # paattu idathula music-a kuraikka vendaam
+        mask[int(max(0, s_) / FRAME): int(e_ / FRAME) + 1] = False
+    g = np.where(mask, gain, 1.0).astype(np.float32)
+    k = 7                                                   # ~0.35s smooth fade (click illa)
+    g = np.convolve(np.pad(g, (k, k), mode="edge"), np.ones(k, dtype=np.float32) / k, "same")[k:-k]
+    wi = wave.open(bgm_in, "rb")
+    ch, sw, sr, nfr = wi.getnchannels(), wi.getsampwidth(), wi.getframerate(), wi.getnframes()
+    if sw != 2 or len(g) == 0:
+        wi.close()
+        shutil.copy(bgm_in, out_path)
+        return
+    wo = wave.open(out_path, "wb")
+    wo.setnchannels(ch); wo.setsampwidth(2); wo.setframerate(sr)
+    blk, pos = sr * 10, 0
+    xs = np.arange(len(g), dtype=np.float32)
+    while pos < nfr:
+        raw = wi.readframes(blk)
+        if not raw:
+            break
+        x = np.frombuffer(raw, dtype=np.int16).reshape(-1, ch).astype(np.float32)
+        t = (np.arange(len(x), dtype=np.float64) + pos) / sr / FRAME - 0.5
+        gg = np.interp(t, xs, g).astype(np.float32)
+        wo.writeframes(np.clip(x * gg[:, None], -32768, 32767).astype(np.int16).tobytes())
+        pos += len(x)
+    wi.close(); wo.close()
+
+
 def step_bgm(video):
-    bgm_path = os.path.join(WORK, "bgm.wav")
-    if os.path.exists(bgm_path):
+    """Video-la irundhu: BGM (kural illaadhadhu) + vocals. Asal kural BGM-la kasiyaama irukka:
+    neelamaana video-va thundaa pirichu, BGM-a 2 thadavai demucs-la odi, pesura idathula konjam duck."""
+    bgm_path = os.path.join(WORK, "bgm_clean.wav")
+    if os.path.exists(bgm_path) and os.path.exists(os.path.join(WORK, "vocals.wav")):
         print("[1] BGM cache irukku, skip")
         return bgm_path
     dev, dev_name = gpu_info()
     tag = "GPU" if dev == "cuda" else "CPU - மெதுவா"
-    print(f"[1] Audio eduthu BGM pirikkirom (device: {dev_name})...")
+    print(f"[1] Audio eduthu BGM pirikkirom (device: {dev_name}, model: {BGM_MODEL}, passes: {BGM_PASSES})...")
     if dev != "cuda":
-        print("  !! GPU illa -> BGM pirikka romba neram aagum. Kaggle Settings-la GPU T4 on pannunga.")
+        print("  !! GPU illa -> BGM pirikka romba neram aagum.")
     full = os.path.join(WORK, "full_audio.wav")
-    sh(f'ffmpeg -y -i "{video}" -vn -ac 2 -ar 44100 "{full}"')
+    if not os.path.exists(full):
+        sh(f'ffmpeg -y -i "{video}" -vn -ac 2 -ar 44100 "{full}"')
     check_cancel()
-    _P(f"🎼 BGM பிரிக்கிறேன் ({tag})...", 10)
-    r = run_cancellable(f'{sys.executable} -m demucs -d {dev} --two-stems=vocals -n htdemucs '
-                        f'-o "{WORK}/demucs" "{full}"',
-                        on_pct=lambda x: _P(f"🎼 BGM பிரிக்கிறேன் ({tag})...", 10 + x * 0.2))
-    hits = glob.glob(os.path.join(WORK, "demucs", "**", "no_vocals.wav"), recursive=True)
-    if r.returncode == 0 and hits:
-        shutil.copy(hits[0], bgm_path)
-        voc = glob.glob(os.path.join(WORK, "demucs", "**", "vocals.wav"), recursive=True)
-        if voc:
-            shutil.copy(voc[0], os.path.join(WORK, "vocals.wav"))
+    total = duration(full)
+    chunk_s = max(120.0, BGM_CHUNK_MIN * 60.0)
+    n = max(1, int(np.ceil(total / chunk_s)))
+    parts_dir = os.path.join(WORK, "bgm_parts")
+    os.makedirs(parts_dir, exist_ok=True)
+    nv_parts, voc_parts = [], []
+    for k in range(n):
+        check_cancel()
+        nv_out = os.path.join(parts_dir, f"nv_{k:03d}.wav")
+        vc_out = os.path.join(parts_dir, f"vc_{k:03d}.wav")
+        nv_parts.append(nv_out); voc_parts.append(vc_out)
+        if os.path.exists(nv_out) and os.path.exists(vc_out):
+            continue                                       # mudincha thundu -> skip (nindru poyirundhaalum thodarum)
+        if n == 1:
+            src = full
+        else:
+            src = os.path.join(parts_dir, f"src_{k:03d}.wav")
+            sh(f'ffmpeg -y -ss {k * chunk_s:.2f} -t {chunk_s:.2f} -i "{full}" -c:a pcm_s16le "{src}"')
+        tmp = os.path.join(parts_dir, f"tmp_{k:03d}")
+        lo, span = 10 + 20 * k / n, 20.0 / n / BGM_PASSES
+
+        def cb_for(pass_i):
+            return lambda x: _P(f"🎼 BGM பிரிக்கிறேன் ({tag}) {k + 1}/{n}...", lo + span * (pass_i + x / 100.0))
+        try:
+            nv, vv = _demucs_run(src, tmp, dev, cb_for(0))
+            shutil.copy(vv, vc_out)
+            cur = nv
+            for ps in range(1, BGM_PASSES):                # 2nd pass: BGM-la meedhi irukkura kural-a neekkum
+                p2 = os.path.join(parts_dir, f"p{ps}_{k:03d}.wav")
+                shutil.copy(cur, p2)
+                nv2, _ = _demucs_run(p2, tmp, dev, cb_for(ps))
+                cur = nv2
+            shutil.copy(cur, nv_out)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            if not ALLOW_BGM_FALLBACK:
+                raise RuntimeError(f"BGM பிரிக்க முடியல (demucs fail) - asal kural kalandha output kudukka maatten. {str(e)[:300]}")
+            print("  !! demucs fail. ALLOW_BGM_FALLBACK=1 -> asal audio-va kuraichu BGM-aa use pannuren:", str(e)[:200])
+            sh(f'ffmpeg -y -ss {k * chunk_s:.2f} -t {chunk_s:.2f} -i "{full}" -af volume=0.12 -c:a pcm_s16le "{nv_out}"')
+            sh(f'ffmpeg -y -ss {k * chunk_s:.2f} -t {chunk_s:.2f} -i "{full}" -c:a pcm_s16le "{vc_out}"')
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            for q in glob.glob(os.path.join(parts_dir, f"src_{k:03d}.wav")) + glob.glob(os.path.join(parts_dir, f"p*_{k:03d}.wav")):
+                try:
+                    os.remove(q)
+                except OSError:
+                    pass
+    voc_all = os.path.join(WORK, "vocals.wav")
+    raw_bgm = os.path.join(WORK, "bgm_raw.wav")
+    _concat_wavs(voc_parts, voc_all)
+    _concat_wavs(nv_parts, raw_bgm)
+    if BGM_DUCK_DB > 0:
+        _P("🎼 BGM-la meedhi kural neekkuren...", 31)
+        try:
+            duck_bgm(raw_bgm, voc_all, bgm_path, BGM_DUCK_DB)
+        except Exception as e:  # noqa
+            print("  duck fail (raw BGM use aagum):", str(e)[:150])
+            shutil.copy(raw_bgm, bgm_path)
     else:
-        print("  !! demucs fail aachu. Fallback: asal audio-va romba kuraichu BGM-aa "
-              "use pannuvom (asal kural mella kekkum).")
-        print("  ", r.stderr[-400:])
-        sh(f'ffmpeg -y -i "{full}" -af volume=0.12 "{bgm_path}"')
+        shutil.copy(raw_bgm, bgm_path)
+    try:
+        os.remove(raw_bgm)
+    except OSError:
+        pass
+    shutil.rmtree(parts_dir, ignore_errors=True)
     return bgm_path
 
 
@@ -1513,7 +1630,7 @@ OMNI_ENABLE = os.environ.get("OMNIVOICE", "1") != "0"        # 0 -> OmniVoice of
 OMNI_REF = os.environ.get("OMNI_REF", "orig")                # edge = Tamil kural reference (Tamil uchcharippu), orig = asal nadigar kural clone
 OMNI_PACE = os.environ.get("OMNI_PACE", "none")                # edge = Tamil TTS-oda vegam/nadai-ya eduthukkum, speed = OMNI_SPEED, none = model-oda vegam
 OMNI_SPEED = float(os.environ.get("OMNI_SPEED", "1.0"))     # OMNI_PACE=speed na use aagum (1.0 = normal)
-OMNI_LANG = os.environ.get("OMNI_LANG", "")                    # "auto" -> ovvoru mozhikkum adhoda code-a sollum | "ta" pola kuduthaa adhai ellaathukkum                    # "ta" kuduthaa language-a sollum (default: sollaadhu - munnaadi mathiri)
+OMNI_LANG = os.environ.get("OMNI_LANG", "auto")                    # "auto" -> ovvoru mozhikkum adhoda code-a sollum | "ta" pola kuduthaa adhai ellaathukkum                    # "ta" kuduthaa language-a sollum (default: sollaadhu - munnaadi mathiri)
 
 OMNI_FIT = os.environ.get("OMNI_FIT", "1") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
@@ -1891,15 +2008,19 @@ def add_song_vocals(track):
 
 
 def keep_original_where_undubbed(track, lines, audios):
-    """Dub kural varaadha idathula 'music mattum' kekkaamal, asal kural-a (vocals.wav) serkkum."""
+    """Dub kural varaadha idathula: KEEP_ORIGINAL=1 na asal kural-a serkkum. Default (0) -> asal kural VARAADHU
+    (andha idam amaithi / BGM mattum). Return: serththa idangal; STATS['undubbed'] = dub illaadha pesum idangal."""
+    STATS["undubbed"] = 0
     voc = os.path.join(WORK, "vocals.wav")
     if not os.path.exists(voc):
         return 0
+    x = None
     try:
-        r = subprocess.run(["ffmpeg", "-v", "error", "-i", voc, "-ac", "1", "-ar", str(SR),
-                            "-f", "s16le", "-"], capture_output=True)
-        x = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
         segs = speech_segments(speech_mask(voc))
+        if KEEP_ORIGINAL:
+            r = subprocess.run(["ffmpeg", "-v", "error", "-i", voc, "-ac", "1", "-ar", str(SR),
+                                "-f", "s16le", "-"], capture_output=True)
+            x = np.frombuffer(r.stdout, dtype=np.int16).astype(np.float32) / 32768.0
     except Exception as e:  # noqa
         print("  original voice check fail:", str(e)[:120])
         return 0
@@ -1908,11 +2029,14 @@ def keep_original_where_undubbed(track, lines, audios):
         dur = len(a) / SR
         if dur > 0.3:                      # fail aana (silent) varigal count aagaadhu
             spans.append((ln["start"], max(ln["end"], ln["start"] + dur) + 0.2))
-    kept = 0
+    kept = undub = 0
     for s_, e_ in segs:
         if any(min(e_, b) - max(s_, a) > 0.15 for a, b in spans):
             continue
-        if any(min(e_, b) - max(s_, a) > 0.15 for a, b in SONGS):      # paattu idam already serthachu
+        if KEEP_SONGS and any(min(e_, b) - max(s_, a) > 0.15 for a, b in SONGS):      # paattu idam already serthachu
+            continue
+        if not KEEP_ORIGINAL:
+            undub += 1
             continue
         i0, i1 = int(max(0, s_ - 0.1) * SR), min(len(x), len(track), int((e_ + 0.1) * SR))
         if i1 - i0 < int(0.2 * SR):
@@ -1924,7 +2048,11 @@ def keep_original_where_undubbed(track, lines, audios):
             seg[-f:] *= np.linspace(1, 0, f)
         track[i0:i1] += seg * 0.9
         kept += 1
-    print(f"  {kept} idathula dub illa -> asal kural serthom")
+    STATS["undubbed"] = undub
+    if KEEP_ORIGINAL:
+        print(f"  {kept} idathula dub illa -> asal kural serthom")
+    else:
+        print(f"  {undub} pesum idathula dub illa -> asal kural serkkala (amaithi)")
     return kept
 
 
@@ -1932,7 +2060,7 @@ def mix_language(total, bgm, lines, audios, lang):
     """Oru mozhiyin kural + BGM-a kalandhu oru audio file (m4a) aakkum. Video length-ke sariyaa irukkum."""
     check_cancel()
     track = np.zeros(int((total + 5) * SR), dtype=np.float32)
-    if SONGS:                                                 # paattu idangal: dub varigal vendaam, asal paattu-a serkkum
+    if SONGS and KEEP_SONGS:                                  # paattu idangal: dub varigal vendaam, asal paattu-a serkkum
         keep = [(ln, a) for ln, a in zip(lines, audios) if not _in_song(ln["start"], ln["start"] + len(a) / SR)]
         lines, audios = [k[0] for k in keep], [k[1] for k in keep]
         print(f"  paattu: {add_song_vocals(track)} idathula asal paattu serthom")
@@ -1954,106 +2082,4 @@ def mix_language(total, bgm, lines, audios, lang):
         fc = (f"[0:a]volume={BGM_VOLUME}[b];[1:a]aresample=44100,volume={VOICE_VOLUME}[d];"
               f"[b][d]amix=inputs=2:duration=first:dropout_transition=0{n}[m];"
               f"[m]alimiter=limit=0.95,apad[a]")
-        return (f'ffmpeg -y -i "{bgm}" -i "{dub_wav}" -filter_complex "{fc}" -map "[a]" '
-                f'-c:a aac -b:a 192k -ar 44100 -ac 2 -t {total:.3f} "{out}"')
-
-    r = sh(build(True), check=False)
-    if r.returncode != 0:  # pazhaya ffmpeg-la normalize illa
-        sh(build(False))
-    return out
-
-
-def mux_all(video, mixes, fmt):
-    """Ellaa mozhi audio track-aiyum ORE video file-la serkkum (thaniththaniyaa varaadhu)."""
-    check_cancel()
-    is_mkv = fmt == "mkv"
-    n = len(mixes)
-    inputs = f'-i "{video}" ' + "".join(f'-i "{p}" ' for _, p in mixes)
-    maps = "-map 0:v:0 " + "".join(f"-map {k + 1}:a " for k in range(n))
-    if is_mkv:
-        maps += "-map 0:a:0? "                      # asal audio kadaisi track-aa
-    meta = ""
-    for k, (lang, _) in enumerate(mixes):
-        L = LANGS[lang]
-        meta += f'-metadata:s:a:{k} language={L["tag"]} -metadata:s:a:{k} title="{L["name"]} Dub" '
-    if is_mkv:
-        meta += f'-metadata:s:a:{n} language=und -metadata:s:a:{n} title="Original" '
-    disp = "-disposition:a:0 default " + "".join(
-        f"-disposition:a:{k} 0 " for k in range(1, n + (1 if is_mkv else 0)))
-    tail = "" if is_mkv else "-movflags +faststart "
-    out = f'"{OUTPUT_VIDEO}"'
-    r = sh(f"ffmpeg -y {inputs}{maps}-c copy {meta}{disp}{tail}{out}", check=False)
-    if r.returncode != 0:                           # video codec container-ku set aagala -> re-encode
-        print("  copy fail, video-va re-encode pannuren:", r.stderr[-200:])
-        sh(f"ffmpeg -y {inputs}{maps}-c:v libx264 -preset veryfast -crf 20 -c:a copy {meta}{disp}{tail}{out}")
-    print(f"\nMudinjadhu -> {OUTPUT_VIDEO}")
-
-
-# ----------------------------- MAIN -----------------------------------------
-def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
-    """Oru video-va thervu seytha mozhi(galil) dub panni, ORE video file-aa output path-a tharum. (Bot idhai kooppidum)"""
-    global WORK, OUTPUT_VIDEO, CANCEL, _P
-    CANCEL = cancel if cancel is not None else threading.Event()
-
-    def _P(msg=None, pct=None):  # noqa: F811  (progress + percentage)
-        try:
-            progress(msg, pct)
-        except TypeError:          # pazhaya progress(msg) mattum edukkum function
-            progress(msg)
-        except Exception:  # noqa
-            pass
-    langs = [l for l in LANG_ORDER if l in set(langs)] or ["ta"]
-    WORK = os.path.join(job_dir, "work")
-    fmt = "mkv" if (str(fmt).lower() == "mkv" or len(langs) > 1) else "mp4"   # pala mozhi -> orey MKV
-    OUTPUT_VIDEO = os.path.join(job_dir, f"dubbed_{'_'.join(langs)}.{fmt}")
-    os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
-    total = duration(video)
-    _P(f"Video: {total/60:.1f} நிமிடம். BGM பிரிக்கிறேன்...", 10)
-    bgm = step_bgm(video)
-    check_cancel()
-    _P("📝 Script எழுதுறேன் (யார் என்ன பேசுறாங்க + நேரம்)...", 30)
-    script = step_script(video)
-    if "ta" in langs and not script.get("tamil_done"):
-        _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
-        finish_tamil(script)
-    ls = script["lines"]
-    voc_ = os.path.join(WORK, "vocals.wav")
-    if script.get("external") and ls and os.path.exists(voc_):
-        try:                                           # unga script video-vin ethanai sadhaveegatham-a cover pannuthu?
-            segs_ = speech_segments(speech_mask(voc_))
-            gap_ = sum(1 for a_, b_ in segs_ if not any(min(b_, l["end"]) - max(a_, l["start"]) > 0.15 for l in ls))
-            if len(segs_) > 15 and gap_ / len(segs_) > 0.3:
-                progress(f"⚠️ Script-ல {len(ls)} வரிகள் மட்டும்தான் இருக்கு, ஆனா வீடியோவுல சுமார் {len(segs_)} பேச்சு "
-                         f"இடங்கள் இருக்கு. {gap_} இடங்கள்ல அசல் (English) குரல் அப்படியே இருக்கும். "
-                         f"முழு episode script அனுப்பிட்டு மறுபடி முயற்சி பண்ணுங்க.")
-        except Exception as e:  # noqa
-            print("  script coverage check fail:", str(e)[:100])
-    span = f" ({ls[0]['start']:.0f}s - {ls[-1]['end']:.0f}s)" if ls else ""
-    names = " + ".join(LANGS[l]["native"] for l in langs)
-    _P(f"{len(ls)} வரிகள்{span}, {len(script['characters'])} characters. {names} குரல் உருவாக்குறேன்...", 50)
-    mixes, n = [], len(langs)
-    for k, lang in enumerate(langs):
-        check_cancel()
-        L = LANGS[lang]
-        p0, p1 = 50 + 40 * k / n, 50 + 40 * (k + 1) / n
-        _P(f"🌐 {L['native']} மொழிபெயர்க்கிறேன்...", p0)
-        texts = step_translate(script, lang)
-        audios = step_tts(script, texts, lang, p0, p1)
-        if STATS["tts_failed"]:
-            progress(f"⚠️ {L['native']}: {STATS['tts_failed']} வரிகளுக்கு குரல் வரல (Gemini limit). மறுபடி அனுப்பிப் பாருங்க.")
-        if STATS.get("untranslated"):
-            progress(f"⚠️ {L['native']}: {STATS['untranslated']} வரிகளை மொழிபெயர்க்க முடியல, அங்க அசல் குரல் இருக்கும்.")
-        _P(f"🎬 {L['native']} audio கலக்கிறேன்...", p1)
-        mixes.append((lang, mix_language(total, bgm, script["lines"], audios, lang)))
-        del audios
-        if STATS.get("orig_kept"):
-            progress(f"⚠️ {L['native']}: script-ல இல்லாத {STATS['orig_kept']} பேச்சு இடங்கள்ல அசல் குரல் இருக்கும் "
-                     f"(TTS fail இல்ல - அந்த இடங்களுக்கு dub வசனமே இல்ல).")
-    _P("🎬 எல்லாத்தையும் ஒரே வீடியோவில் சேர்க்கிறேன்...", 94)
-    mux_all(video, mixes, fmt)
-    return OUTPUT_VIDEO
-
-
-if __name__ == "__main__":
-    video = find_video()
-    dub(video, OUT_DIR, langs=[x for x in os.environ.get("DUB_LANGS", "ta").split(",") if x])
+ 
