@@ -681,13 +681,13 @@ def speech_mask(vocals_path):
     return np.convolve(dil.astype(int), np.ones(9), "same") >= 9
 
 
-def find_gaps(mask, lines, min_gap=1.0):
+def find_gaps(mask, lines, min_gap=0.5):
     """Kural kekkuthu aana script-la illatha idangal."""
     n = len(mask)
     covered = np.zeros(n, dtype=bool)
     for ln in lines:
-        a = max(0, int((ln["start"] - 0.3) / FRAME))
-        b = min(n, int((ln["end"] + 0.3) / FRAME) + 1)
+        a = max(0, int((ln["start"] - 0.15) / FRAME))
+        b = min(n, int((ln["end"] + 0.15) / FRAME) + 1)
         covered[a:b] = True
     for s_, e_ in SONGS:                                     # paattu idangalil gap fill vendaam
         covered[max(0, int(s_ / FRAME)):min(n, int(e_ / FRAME) + 1)] = True
@@ -1695,7 +1695,7 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     if cid is not None and OMNI["model"] is not None:
         for _try in range(6 if STRICT_VOICE else 3):   # same character voice-ae irukka: thirumba try pannum
             try:
-                a = omni_speak(text, cid, ev, emotion, lang)
+                a = omni_speak(text, cid, ev, emotion, lang, bare=(_try >= 2))   # 3-vadhu try-la options illaama (varaadha varigal fix)
                 if a is not None:
                     OMNI["fails"] = 0
                     return a
@@ -1844,7 +1844,8 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
                 pk = None
             if pk is not None:
                 write_wav(path, pk[0], SR)
-                got = (path, pk[1])
+                got = (path, None if REF_TEXT_AUTO else pk[1])
+                print(f"  ref {cid}: asal kural clip {len(pk[0]) / SR:.1f}s")
         if got is None and OMNI_REF != "orig_only":
             epath = os.path.join(WORK, f"ref_{lang}_{cid}.wav")
             try:                                             # asal clip illa -> edge-tts clip reference (andha mozhiyil)
@@ -1853,6 +1854,9 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
                 got = (epath, ref_text)
             except Exception as e:  # noqa
                 print(f"  ref {cid} fail: {str(e)[:100]}")
+        if got and os.path.basename(got[0]).startswith("ref_" + lang + "_"):
+            print(f"  ⚠️ {cid}: asal kural clip kidaikkala -> generic kural reference (kural match aagaadhu)")
+            REPORT["ref_generic"] = REPORT.get("ref_generic", 0) + 1
         if got:
             OMNI["refs"][cid] = got
     OMNI["ref_stats"] = {}                                   # character -> {emb, f0} (kural check-ku)
@@ -1894,7 +1898,7 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
           f"{len(OMNI['refs']) - n_orig} edge-tts reference)")
 
 
-def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
+def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=False):
     m = OMNI["model"]
     ref = OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
     if m is None or ref is None or time.time() < OMNI["off_until"]:
@@ -1911,7 +1915,9 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
         kw["speed"] = OMNI_SPEED
     if OMNI_LANG:
         kw["language"] = LANGS[lang]["code"] if OMNI_LANG.lower() in ("auto", "1", "on", "yes") else OMNI_LANG
-    if ref[1]:
+    if bare:                                                 # rescue: kuzhappam tharra options ellaam ilaama (duration/language/ref_text)
+        kw = {}
+    elif ref[1]:
         kw["ref_text"] = ref[1]                              # transcript illaiyaa OmniVoice thaanaaga ketkum
     best = None
     tries = max(1, VOICE_TRIES) if (VOICE_MATCH and OMNI.get("ref_stats", {}).get(cid)) else 1
@@ -1927,7 +1933,11 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
             if len(a) < int(0.2 * SR):
                 continue
             a = trim_silence(a)
-            score, semi, ok = voice_check(a, cid, emotion)
+            try:
+                score, semi, ok = voice_check(a, cid, emotion)
+            except Exception as e:  # noqa
+                print("  voice_check error:", str(e)[:100])
+                score, semi, ok = 0.5, None, True
             if best is None or score > best[0]:
                 best = (score, a, semi, ok)
             if ok:
@@ -1946,6 +1956,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
 
 
 # ------------------- Asal kural-ku othukkura: reference thervu + kural check (VOICE_MATCH) -------------------
+REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
 VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
 VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.35"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
@@ -2065,6 +2076,8 @@ def voice_check(a, cid, emotion="neutral"):
 
 
 def _cut_voc(voc, s, e):
+    if e - s > 1.2:
+        s, e = s + 0.08, e - 0.08
     r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{s:.2f}", "-t", f"{e - s:.2f}", "-i", voc,
                         "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"], capture_output=True)
     return np.frombuffer(r.stdout, dtype=np.float32).copy()
@@ -2082,13 +2095,14 @@ def pick_reference(cid, lines, mask, voc):
         d = e_ - s_
         if d < 0.6:
             continue
-        if any(o["start"] < e_ + 0.25 and o["end"] > s_ - 0.25 for o in others):   # mathavanga kuralum kalandhirukkum
-            continue
+        overl = any(o["start"] < e_ and o["end"] > s_ for o in others)                 # mathavanga kuralum kalandhirukkum
         a, b = int(s_ / FRAME), int(e_ / FRAME)
         frac = float(mask[a:b].mean()) if b > a else 0.0
-        if frac < 0.5:
+        if frac < 0.3:
             continue
-        segs.append((ln, frac, d))
+        segs.append((ln, frac, d, overl))
+    clean = [t for t in segs if not t[3]]
+    segs = [(l, f, d) for l, f, d, _ in (clean or segs)]    # suththamaana clip illaina kooda asal kural-ae (generic TTS-ku pogaadhu)
     if not segs:
         return None
     cands = []                                       # (audio, text|None, score)
@@ -3081,6 +3095,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             rep_.append(f"{STATS['sped']} வரிகள் வேகப்படுத்தப்பட்டன")
         if STATS.get("shortened"):
             rep_.append(f"{STATS['shortened']} சுருக்கப்பட்டன")
+        if REPORT.get("ref_generic"):
+            rep_.append(f"⚠️ {REPORT['ref_generic']} characters-ku asal குரல் clip கிடைக்கல")
         if STATS.get("voice_retry") or STATS.get("pitch_fixed"):
             rep_.append(f"குரல் match: {STATS.get('voice_retry', 0)} மறுமுயற்சி, {STATS.get('pitch_fixed', 0)} pitch சரிசெய்தல்")
         if STATS.get("asr_retry"):
