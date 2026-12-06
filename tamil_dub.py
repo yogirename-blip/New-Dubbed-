@@ -448,6 +448,9 @@ If the original is a formal or bookish sentence, say the same thing the way peop
 phrases, fillers and reactions (ஆமா, சரி, என்னடா, அட, ஹ்ம்ம், ச்சே, அய்யோ) over full textbook sentences.
 Match respect level to the relationship: friends/younger use நீ/டா/டி, elders/strangers/boss use நீங்க/சார்/அண்ணா/அக்கா.
 Read every line aloud in your head; if it sounds like reading from a book or a news bulletin, rewrite it.
+Pronouns: angry / hostile / equal / younger -> நீ, உன், -ற, -ட forms (e.g. "என்ன தொட வந்தியா?"), NOT "நீங்கள் என்னை தொட வந்தீர்கள்".
+Use நீங்க only for elders, boss, polite strangers. Every line is DIRECT speech, never reported speech (no "...என்று", no "...அப்படின்னு" at the end).
+Give each character their own manner (cold / firm / playful); do not make every woman sound cute.
 
 Speakers: use the video (who is on screen, who is speaking) and the voices to decide who speaks.
 Use stable IDs like C1, C2, C3. The same person must ALWAYS get the same ID.
@@ -512,6 +515,15 @@ Formal -> casual examples:
   "அவர்கள் எங்கே சென்றிருக்கிறார்கள் என்று தெரியவில்லை" -> "அவங்க எங்க போயிருக்காங்கன்னே தெரியல"
 Use everyday English words in Tamil script the way people really talk (டைம், பிளான், ப்ராப்ளம், ஃப்ரெண்ட், ஹெல்ப், சீக்கிரம்,
 ஓகே, சாரி, ப்ளீஸ்) when it feels natural. Contractions and drops are good: -ிட்டு, -ிருக்கேன், -னு, -ன்னு, -ல்ல.
+PRONOUN / RESPECT CHECK (very common mistake): look at "to" and "scene". If the speaker is angry, hostile, an equal, younger,
+or confronting an enemy / stranger, use நீ / உன் / -ற / -ட forms, NOT நீங்கள் / -ீர்கள். Use நீங்க only for elders, a boss or a
+polite stranger. Example: "நீங்கள் என்னை தொட வந்தீர்கள்" (stiff, sounds like a translation) -> "என்ன தொடவா வந்த?" or "என்ன தொட வந்தியா?".
+In speech the object ending -ஐ is dropped: என்னை->என்ன, உன்னை->உன்ன, அவனை->அவன.
+DIRECT SPEECH ONLY: every line is what the person SAYS to the other person. Never write it as a report or quote
+(no "...என்று சொன்னாள்", no trailing "...ன்னு" / "...அப்படின்னு"). If the English is "You came to touch me?" the Tamil is "என்ன தொட வந்தியா?".
+EACH CHARACTER SOUNDS DIFFERENT: a cold or serious character speaks short, flat and sharp; a teacher / authority speaks firm;
+only a clearly cute or childlike character gets soft, playful words. Do NOT give every woman a sweet, cute, high-pitched tone
+and do not add cute endings (-ம்மா, -ங்க ணா, -ப்பா) unless the original character really talks like that.
 Rules:
 - Spoken forms: இருக்கிறது->இருக்கு, செய்கிறேன்->பண்றேன்/செய்றேன், சொல்கிறாய்->சொல்ற, வருகிறேன்->வரேன்,
   போகிறேன்->போறேன், இல்லை->இல்ல, வேண்டும்->வேணும், ஆனால்->ஆனா, அதனால்->அதனால, நீங்கள்->நீங்க,
@@ -939,14 +951,31 @@ _COLLOQ = [
 ]
 
 
+_COLLOQ_EXTRA = [
+    # accusative -ஐ is dropped in speech: என்னை -> என்ன, உன்னை -> உன்ன
+    (r"என்னை(?![\u0B80-\u0BFF])", "என்ன"), (r"உன்னை(?![\u0B80-\u0BFF])", "உன்ன"),
+    (r"அவனை(?![\u0B80-\u0BFF])", "அவன"), (r"அவளை(?![\u0B80-\u0BFF])", "அவள"),
+    (r"உங்களை(?![\u0B80-\u0BFF])", "உங்கள"), (r"நம்மை(?![\u0B80-\u0BFF])", "நம்மள"),
+    # nee-form questions: வந்தாயா -> வந்தியா
+    (r"வந்தாயா", "வந்தியா"), (r"போனாயா", "போனியா"), (r"பார்த்தாயா", "பாத்தியா"), (r"சொன்னாயா", "சொன்னியா"),
+    (r"கேட்டாயா", "கேட்டியா"), (r"செய்தாயா", "பண்ணியா"), (r"வந்தாய்", "வந்த"), (r"போனாய்", "போன"),
+    (r"வந்தீர்களா", "வந்தீங்களா"), (r"வந்தீர்கள்", "வந்தீங்க"),
+]
+# a line must be DIRECT speech. Trailing 'என்று / அப்படின்னு' makes the actor sound like he is quoting someone.
+_QUOTE_TAIL = re.compile(r"[\s,]+(என்று|அப்படின்னு|அப்படினு|என்றே|ன்னு)\s*(?=[.!?…\"']*$)")
+
+
 def colloquial(text):
+    text = _QUOTE_TAIL.sub("", text)
+    for pat, rp in _COLLOQ_EXTRA:
+        text = re.sub(pat, rp, text)
     for pat, rp in _COLLOQ:
         text = re.sub(pat, rp, text)
     return text
 
 
 # innum 'pustaga Tamil' maadhiri irukkura varigalai kandupidikka
-FORMAL_RE = re.compile(r"(கிறே|கிறா|கிறோ|கிறீ|கிறது|இங்கே|அங்கே|எங்கே|ங்கள்|ார்கள்|ன்றால்|தால்(?![\u0B80-\u0BFF])|"
+FORMAL_RE = re.compile(r"(ீர்கள்|ாயா|என்னை(?![\u0B80-\u0BFF])|உன்னை(?![\u0B80-\u0BFF])|கிறே|கிறா|கிறோ|கிறீ|கிறது|இங்கே|அங்கே|எங்கே|ங்கள்|ார்கள்|ன்றால்|தால்(?![\u0B80-\u0BFF])|"
                        r"வேண்டும்|இல்லை|ஆனால்|மிகவும்|செய்|கொள்கிறே|இயலும்|இயலாது|வேண்டியது|அவர்களை|உள்ளது|உள்ளன|அனைவ|அவ்வாறு|இவ்வாறு|"
                        r"எவ்வாறு|தாங்கள்|யாது|ஆகிய|கொண்டிருக்|ிருக்கின்ற|இருந்தார்கள்|சென்ற|கூறி|அவனுடைய|அவளுடைய|இன்று|நேற்று)")
 
@@ -1808,24 +1837,14 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
         path = os.path.join(WORK, f"ref_{cid}.wav")
         got = None
         if mask is not None:
-            best, bscore = None, 0.0
-            for ln in lines:
-                if ln.get("speaker") != cid or not ln.get("original"):
-                    continue
-                d = ln["end"] - ln["start"]
-                if not 2.0 <= d <= 14.0:
-                    continue
-                a, b = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
-                frac = float(mask[a:b].mean()) if b > a else 0.0
-                score = frac * min(d, 8.0)
-                if frac >= 0.5 and score > bscore:
-                    best, bscore = ln, score
-            if best is not None:
-                r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{best['start']:.2f}",
-                                    "-t", f"{min(best['end'] - best['start'], 10.0):.2f}", "-i", voc,
-                                    "-ac", "1", "-ar", str(SR), path], capture_output=True)
-                if r.returncode == 0 and os.path.exists(path):
-                    got = (path, None if best.get("md") else best["original"])
+            try:
+                pk = pick_reference(cid, lines, mask, voc)
+            except Exception as e:  # noqa
+                print(f"  ref {cid} thervu fail: {str(e)[:100]}")
+                pk = None
+            if pk is not None:
+                write_wav(path, pk[0], SR)
+                got = (path, pk[1])
         if got is None and OMNI_REF != "orig_only":
             epath = os.path.join(WORK, f"ref_{lang}_{cid}.wav")
             try:                                             # asal clip illa -> edge-tts clip reference (andha mozhiyil)
@@ -1836,6 +1855,15 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
                 print(f"  ref {cid} fail: {str(e)[:100]}")
         if got:
             OMNI["refs"][cid] = got
+    OMNI["ref_stats"] = {}                                   # character -> {emb, f0} (kural check-ku)
+    if VOICE_MATCH:
+        for cid, rf in OMNI["refs"].items():
+            try:
+                ra = read_wav(rf[0])
+                OMNI["ref_stats"][cid] = {"emb": spk_embed(ra), "f0": f0_median(ra)}
+            except Exception as e:  # noqa
+                print(f"  ref stats {cid} fail: {str(e)[:100]}")
+        print("  reference pitch (Hz):", {c: (round(v["f0"]) if v.get("f0") else None) for c, v in OMNI["ref_stats"].items()})
     OMNI["refs_emo"] = {}                                    # (character, emotion) -> andha uNarchiyil pesina asal clip
     if mask is not None and OMNI_EMO_REF:                    # default OFF: ovvoru emotion-kum vera clip = vera kural
         for cid in chars:
@@ -1881,21 +1909,222 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None):
         kw = {"duration": round(float(fit), 2)}
     if not kw and OMNI_PACE != "none" and OMNI_SPEED != 1.0:
         kw["speed"] = OMNI_SPEED
+    if OMNI_LANG:
+        kw["language"] = LANGS[lang]["code"] if OMNI_LANG.lower() in ("auto", "1", "on", "yes") else OMNI_LANG
+    if ref[1]:
+        kw["ref_text"] = ref[1]                              # transcript illaiyaa OmniVoice thaanaaga ketkum
+    best = None
+    tries = max(1, VOICE_TRIES) if (VOICE_MATCH and OMNI.get("ref_stats", {}).get(cid)) else 1
     with _omni_lock:                                         # oru GPU model -> orey nerathula onnu
-        if OMNI_LANG:
-            kw["language"] = LANGS[lang]["code"] if OMNI_LANG.lower() in ("auto", "1", "on", "yes") else OMNI_LANG
-        try:                                                 # oru character-ku oru seed -> ellaa varigalilum orey kural
-            import torch
-            torch.manual_seed((sum(ord(ch) for ch in str(cid)) * 7919 + getattr(_TL, 'bump', 0) * 104729) % 2**31)
-        except Exception:  # noqa
-            pass
-        if ref[1]:
-            kw["ref_text"] = ref[1]                            # transcript illaiyaa OmniVoice thaanaaga ketkum
-        out = m.generate(text=text, ref_audio=ref[0], **kw)
-    a = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
-    if len(a) < int(0.2 * SR):
+        for k in range(tries):
+            try:                                             # oru character-ku oru seed -> orey kural; check fail na vera seed
+                import torch
+                torch.manual_seed((sum(ord(ch) for ch in str(cid)) * 7919 + (getattr(_TL, 'bump', 0) + k * 3) * 104729) % 2**31)
+            except Exception:  # noqa
+                pass
+            out = m.generate(text=text, ref_audio=ref[0], **kw)
+            a = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
+            if len(a) < int(0.2 * SR):
+                continue
+            a = trim_silence(a)
+            score, semi, ok = voice_check(a, cid, emotion)
+            if best is None or score > best[0]:
+                best = (score, a, semi, ok)
+            if ok:
+                break
+            STATS["voice_retry"] = STATS.get("voice_retry", 0) + 1
+    if best is None:
         raise RuntimeError("OmniVoice too short")
-    return trim_silence(a)
+    _, a, semi, ok = best
+    if not ok and VOICE_PITCH_FIX and semi is not None and abs(semi) > VOICE_MAX_SEMI:
+        # poonai / kuzhandhai pola melum uyarndha (alladhu thaazhndha) kural -> asal pitch-ku konduvaruvom
+        shift = float(np.clip(-semi + (1.0 if emotion in ("shout", "angry", "scared", "happy") and semi > 0 else 0.0), -7.0, 7.0))
+        a = pitch_shift_np(a, shift)
+        STATS["pitch_fixed"] = STATS.get("pitch_fixed", 0) + 1
+    return a
+
+
+
+# ------------------- Asal kural-ku othukkura: reference thervu + kural check (VOICE_MATCH) -------------------
+VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
+VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.35"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
+VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
+VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "4"))             # oru varikku max seed try
+VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "1") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
+REF_TARGET_SEC = float(os.environ.get("REF_TARGET_SEC", "5.0"))      # reference clip kuraindhapatcham evvalavu neram irukkanum (kuttu varigalai serththu)
+_SPK = {"clf": None, "tried": False, "dev": "cpu"}
+
+
+def _spk_clf():
+    """ECAPA speaker model (onnu thadavai mattum ethuthu)."""
+    if _SPK["tried"]:
+        return _SPK["clf"]
+    _SPK["tried"] = True
+    try:
+        import torch
+        try:
+            from speechbrain.inference.speaker import EncoderClassifier
+        except ImportError:
+            from speechbrain.pretrained import EncoderClassifier
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        _SPK["dev"] = dev
+        _SPK["clf"] = EncoderClassifier.from_hparams(source="speechbrain/spkrec-ecapa-voxceleb",
+                                                     savedir=os.path.join(WORK, "spk_ecapa"), run_opts={"device": dev})
+    except Exception as e:  # noqa
+        print("  speaker model load fail (kural check pitch mattum):", str(e)[:120])
+        _SPK["clf"] = None
+    return _SPK["clf"]
+
+
+def spk_embed(x):
+    """x = SR (24k) mono float32 -> unit-norm ECAPA embedding (illaina None)."""
+    clf = _spk_clf()
+    if clf is None or len(x) < int(0.8 * SR):
+        return None
+    try:
+        import torch
+        y = _to16k(np.asarray(x, dtype=np.float32))[:16000 * 12]
+        with torch.no_grad():
+            e = clf.encode_batch(torch.from_numpy(y).unsqueeze(0).to(_SPK["dev"])).squeeze().cpu().numpy()
+        return (e / (np.linalg.norm(e) + 1e-9)).astype(np.float32)
+    except Exception as e:  # noqa
+        print("  spk_embed fail:", str(e)[:100])
+        return None
+
+
+def f0_median(x):
+    """Median pitch (Hz) of voiced frames (autocorrelation). Whisper / too short -> None."""
+    x = np.asarray(x, dtype=np.float32)
+    if len(x) < int(0.35 * SR):
+        return None
+    y = _to16k(x)
+    fs = 16000
+    fl, hop = int(0.04 * fs), int(0.02 * fs)
+    lo, hi = int(fs / 450), int(fs / 70)
+    rms_all = float(np.sqrt((y ** 2).mean() + 1e-12))
+    win = np.hanning(fl).astype(np.float32)
+    vals = []
+    for i in range((len(y) - fl) // hop):
+        f = y[i * hop: i * hop + fl]
+        f = f - f.mean()
+        if float(np.sqrt((f ** 2).mean())) < 0.5 * rms_all:
+            continue
+        sp = np.fft.rfft(f * win, 2 * fl)
+        ac = np.fft.irfft(sp * np.conj(sp))[:fl]
+        if ac[0] <= 0:
+            continue
+        ac = ac / ac[0]
+        seg = ac[lo: hi + 2]
+        m = float(seg.max())
+        if m < 0.5:
+            continue
+        k = None
+        for j in range(1, len(seg) - 1):                  # first strong peak = real period (not octave-down)
+            if seg[j] >= 0.9 * m and seg[j] >= seg[j - 1] and seg[j] >= seg[j + 1]:
+                k = j
+                break
+        if k is None:
+            continue
+        vals.append(fs / (lo + k))
+    if len(vals) < 5:
+        return None
+    return float(np.median(vals))
+
+
+def pitch_shift_np(x, semi):
+    """Neram maaraama pitch maatthum (asetrate + atempo)."""
+    r = 2.0 ** (semi / 12.0)
+    if abs(semi) < 0.2:
+        return x
+    af = f"asetrate={int(SR * r)},aresample={SR},atempo={1.0 / r:.5f}"
+    p = subprocess.run(["ffmpeg", "-v", "error", "-f", "f32le", "-ar", str(SR), "-ac", "1", "-i", "-", "-af", af,
+                        "-f", "f32le", "-ar", str(SR), "-ac", "1", "-"],
+                       input=np.asarray(x, dtype=np.float32).tobytes(), capture_output=True)
+    if p.returncode != 0 or not p.stdout:
+        return x
+    return np.frombuffer(p.stdout, dtype=np.float32).copy()
+
+
+def voice_check(a, cid, emotion="neutral"):
+    """(score, semitone_diff, ok). Asal reference kural-oda eppadi othukkudhu."""
+    st = OMNI.get("ref_stats", {}).get(cid)
+    if not VOICE_MATCH or not st:
+        return 1.0, None, True
+    sim = semi = None
+    if st.get("emb") is not None:
+        e = spk_embed(a)
+        if e is not None:
+            sim = float(np.dot(e, st["emb"]))
+    f = f0_median(a)
+    if f and st.get("f0"):
+        semi = 12.0 * float(np.log2(f / st["f0"]))
+    up = VOICE_MAX_SEMI + (2.0 if emotion in ("shout", "angry", "scared", "happy") else 0.0)
+    ok = (sim is None or sim >= VOICE_MIN_SIM) and (semi is None or -VOICE_MAX_SEMI <= semi <= up)
+    score = (sim if sim is not None else 0.5) - 0.05 * abs(semi or 0.0)
+    return score, semi, ok
+
+
+def _cut_voc(voc, s, e):
+    r = subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{s:.2f}", "-t", f"{e - s:.2f}", "-i", voc,
+                        "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"], capture_output=True)
+    return np.frombuffer(r.stdout, dtype=np.float32).copy()
+
+
+def pick_reference(cid, lines, mask, voc):
+    """Character-oda SUTHAMANA asal kural reference: ?mathavanga ore neram pesura idam illa, speech mattum,
+    kuttu varigal mattum irundha 2-4 varigalai serththu >= REF_TARGET_SEC. Palla clip irundha 'medoid' (mathavatrodu adhigam othukkura) clip."""
+    others = [o for o in lines if o.get("speaker") != cid]
+    segs = []
+    for ln in lines:
+        if ln.get("speaker") != cid:
+            continue
+        s_, e_ = ln["start"], ln["end"]
+        d = e_ - s_
+        if d < 0.6:
+            continue
+        if any(o["start"] < e_ + 0.25 and o["end"] > s_ - 0.25 for o in others):   # mathavanga kuralum kalandhirukkum
+            continue
+        a, b = int(s_ / FRAME), int(e_ / FRAME)
+        frac = float(mask[a:b].mean()) if b > a else 0.0
+        if frac < 0.5:
+            continue
+        segs.append((ln, frac, d))
+    if not segs:
+        return None
+    cands = []                                       # (audio, text|None, score)
+    for ln, frac, d in segs:
+        if d >= 2.5:
+            e2 = ln["start"] + min(d, 10.0)
+            cands.append((_cut_voc(voc, ln["start"], e2), None if ln.get("md") else ln.get("original"), frac * min(d, 8.0), 1))
+    if len(cands) < 3 or max(c[2] for c in cands) < 2.0:       # kuttu varigal mattum -> serththu oru reference aakkum
+        order = sorted(segs, key=lambda t: -(t[1] * min(t[2], 5.0)))
+        parts, texts, tot = [], [], 0.0
+        for ln, frac, d in order:
+            if tot >= REF_TARGET_SEC or len(parts) >= 5:
+                break
+            seg_a = _cut_voc(voc, ln["start"], ln["start"] + min(d, 6.0))
+            if len(seg_a) < int(0.4 * SR):
+                continue
+            parts += [seg_a, np.zeros(int(0.15 * SR), dtype=np.float32)]
+            texts.append(ln.get("original") or "")
+            tot += d
+        if parts and tot >= 1.0:
+            txt = None if (any(not t for t in texts) or any(l.get("md") for l, _, _ in order[:len(texts)])) else " ".join(texts)
+            cands.append((np.concatenate(parts), txt, 0.5 * min(tot, 8.0), 0))
+    cands = [c for c in cands if len(c[0]) >= int(0.8 * SR)]
+    if not cands:
+        return None
+    best = max(cands, key=lambda c: c[2])
+    singles = [c for c in cands if c[3] == 1]
+    if len(singles) >= 3:                              # medoid: mathavanga-kooda adhigam othukkura clip = suththamaana / orey aal
+        embs = [spk_embed(c[0]) for c in singles]
+        if all(e is not None for e in embs):
+            M = np.stack(embs)
+            sims = M @ M.T
+            med = (sims.sum(1) - 1.0) / (len(singles) - 1)
+            idx = int(np.argmax(med + 0.02 * np.array([c[2] for c in singles])))
+            best = singles[idx]
+    return best
 
 
 # ------------------- Asal kural-ku othukkura (loudness) + offline NLLB fallback -------------------
@@ -2012,7 +2241,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
-    STATS.update(sped=0, asr_retry=0, shortened=0, lines_total=len(lines))
+    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -2852,6 +3081,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             rep_.append(f"{STATS['sped']} வரிகள் வேகப்படுத்தப்பட்டன")
         if STATS.get("shortened"):
             rep_.append(f"{STATS['shortened']} சுருக்கப்பட்டன")
+        if STATS.get("voice_retry") or STATS.get("pitch_fixed"):
+            rep_.append(f"குரல் match: {STATS.get('voice_retry', 0)} மறுமுயற்சி, {STATS.get('pitch_fixed', 0)} pitch சரிசெய்தல்")
         if STATS.get("asr_retry"):
             rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
         if REPORT.get("merged"):
