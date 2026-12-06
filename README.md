@@ -55,3 +55,4 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - `STRICT_VOICE=1` (default): OmniVoice fail aanaa Gemini/edge-tts-ku maaraadhu (adhaan kural maaraikkaaranam); 6 thadavai + 3 round marubadi try pannum.
 - **Codec / bitrate match**: asal video-vin mudhal audio track-a ffprobe-la padichu: Dolby Digital Plus (eac3) -> eac3, Dolby Digital (ac3) -> ac3, AAC -> aac, same bitrate (AC-3 max 640k), same sample rate, same channels (5.1 na dub center-la, BGM L/R + surround). DTS/TrueHD/FLAC -> AC3 (5.1) alladhu AAC (stereo).
 - **Pazhaya `work/tts` folder-a delete pannitu odunga** (pazhaya cache-la click irukkum).
+- **Missing-line fix**: kural varaadha line-ku kadaisi (4-vadhu) marubadi round-la mattum vera engine fallback (line vittu pogaadhu). Script-la miss aana idangal-ku 3-vadhu Gemini gap-fill pass. Dub illaadha <=0.7s chinna sathangal (moochu/munangal) asal-a serkkum (`KEEP_NONVERBAL=0` na off).
