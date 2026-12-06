@@ -1975,7 +1975,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
 # ------------------- Asal kural-ku othukkura: reference thervu + kural check (VOICE_MATCH) -------------------
 OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "1") != "0"        # 1 -> kobam/sogam/kathal variga-ku andha uNarchiyil pesina (aana ADHE kural) clip
 STYLE_REF_MIN_SIM = float(os.environ.get("STYLE_REF_MIN_SIM", "0.55"))
-REF_TEXT_AUTO = os.environ.get.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
+REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
 VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
 VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.35"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
