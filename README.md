@@ -56,3 +56,18 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - **Codec / bitrate match**: asal video-vin mudhal audio track-a ffprobe-la padichu: Dolby Digital Plus (eac3) -> eac3, Dolby Digital (ac3) -> ac3, AAC -> aac, same bitrate (AC-3 max 640k), same sample rate, same channels (5.1 na dub center-la, BGM L/R + surround). DTS/TrueHD/FLAC -> AC3 (5.1) alladhu AAC (stereo).
 - **Pazhaya `work/tts` folder-a delete pannitu odunga** (pazhaya cache-la click irukkum).
 - **Missing-line fix**: kural varaadha line-ku kadaisi (4-vadhu) marubadi round-la mattum vera engine fallback (line vittu pogaadhu). Script-la miss aana idangal-ku 3-vadhu Gemini gap-fill pass. Dub illaadha <=0.7s chinna sathangal (moochu/munangal) asal-a serkkum (`KEEP_NONVERBAL=0` na off).
+
+## 🚀 Quality + reliability upgrade (latest)
+**Reliability (30-60 min videos)**
+- **Gemini key rotation**: Kaggle Secrets-la `GEMINI_API_KEY`, `GEMINI_API_KEY_2` ... `GEMINI_API_KEY_8` (alladhu `GEMINI_API_KEYS` = comma-separated) add pannunga. Quota theernthaa adutha key-ku maarum. Notebook-la secrets loop-la indha peyargalaiyum serkkanum.
+- **Whisper fallback** (`WHISPER_FALLBACK=1`): Gemini oru chunk-la fail aanaa Whisper-la text+neram eduththu, Gemini-la Tamil aakkum (speaker W1).
+- **Resume**: `rm -rf .../jobs/*/work` vara-ya remove pannunga. Session nindraalum script.json + ovvoru vari wav cache-la irundhu thodarum.
+- **GPU memory cleanup** demucs mudinjadhum.
+- **Final report** (Telegram): vari count, veegam kootina, suruukkina, marubadi uruvaakkina, key maatram, room/loudness.
+
+**Original-dub feel**
+- **Speaker merge** (`SPEAKER_MERGE=1`, `SPEAKER_MERGE_THR=0.68`): ECAPA speaker embedding-la orey aalukku vera ID kuduththa characters-a merge (gender same + ore neram pesaadha).
+- **ASR check** (`ASR_CHECK=1`, `ASR_MODEL=openai/whisper-small`, `ASR_MAX_CER=0.75`): uruvaakkina ovvoru vari-yum Whisper-la thirumba ketu text-oda othukkalana / amaidhi / romba neelam na vera seed-la marubadi (2 thadavai).
+- **Neelamaana vari**: 2 thadavai suruukki marubadi uruvaakkum, appuram OmniVoice fit, appuram veegam.
+- **Room match** (`ROOM_MATCH=1`, `ROOM_MAX_WET=0.12`, `EQ_MAX_DB=4`): asal kural-oda EQ + echo alavai dub kural-ku poduthu.
+- **Loudness match** (`LOUDNORM=1`): asal video loudness-ku 2-pass loudnorm; AC3/EAC3-ku dialnorm set.
