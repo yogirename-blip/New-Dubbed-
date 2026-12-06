@@ -35,3 +35,15 @@
 5. `python tamil_bot.py`
 
 GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practical இல்ல.
+
+## ✅ Pazhaya kural (asal kural) neekkum fix
+- BGM பிரிப்பு இப்போ **2 தடவை** demucs-ல ஓடும் (`BGM_PASSES=2`) -> BGM-ல மீதி இருந்த சின்ன அசல் குரல் போயிடும்
+- பேசுற இடங்கள்ல BGM-ஐ 3 dB குறைக்கும் (`BGM_DUCK_DB=3`, 0 = off)
+- நீளமான வீடியோ (1 மணி நேரம்) 10 நிமிட துண்டுகளா பிரிச்சு பிரிக்கும் (`BGM_CHUNK_MIN=10`) -> RAM பத்தும்; நடுவுல நின்னா தொடரும்
+- dub இல்லாத இடத்துல அசல் குரல் **சேர்க்காது** (`KEEP_ORIGINAL=0` default). பழைய மாதிரி வேணும்னா `KEEP_ORIGINAL=1`
+- MKV-ல 'Original' track சேர்க்காது (`ORIG_TRACK=1` போட்டா சேர்க்கும்)
+- demucs fail ஆனா அசல் ஆடியோவை BGM-ஆ போடாது, error காட்டும் (`ALLOW_BGM_FALLBACK=1` போட்டா பழைய மாதிரி)
+- பாட்டு இடங்கள்ல அசல் பாடல் இருக்கும் (`KEEP_SONGS=1`); பாட்டும் டப் பண்ணனும்னா `KEEP_SONGS=0`
+- `OMNI_LANG` default இப்போ `auto` -> தெலுங்கு/மலையாளம்/கன்னடம்/ஹிந்தி சரியான உச்சரிப்புல வரும்
+- இன்னும் சுத்தமா வேணும்னா `BGM_MODEL=htdemucs_ft` (4 மடங்கு நேரம்)
+- **பழைய work folder-ஐ delete பண்ணிட்டு ஓட்டுங்க** (பழைய BGM cache-ல கசிவு இருக்கும்)
