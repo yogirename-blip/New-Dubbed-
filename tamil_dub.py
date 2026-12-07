@@ -4289,6 +4289,320 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
     return OUTPUT_VIDEO
 
 
+# ============================ SILENT VIDEO MODE (audio illaadha video + subtitle) ============================
+# Video-la audio / BGM illa, aana Tamil subtitle irukku -> subtitle-a ovvoru character-kum ORE nilaiyaana kural-la pesa vechchu,
+# BGM-um thaanaaga serththu (bgm/ folder-la unga paadal irundhaa adhu, illaina thaanaaga uruvaakkum), subtitle-oda oru video aakkum.
+BGM_DIR      = os.environ.get("BGM_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bgm"))
+SIL_BGM_VOL  = float(os.environ.get("SIL_BGM_VOL", "0.35"))      # BGM sathham (0.2 = mella, 0.5 = nalla kekkum)
+SIL_DUCK_DB  = float(os.environ.get("SIL_DUCK_DB", "7"))         # pesura idathula BGM-a ivlo dB kuraikkum
+SIL_VOICE_RMS = float(os.environ.get("SIL_VOICE_RMS", "0.1"))    # ellaa kuralum ore alavu sathathula
+BGM_SR       = 44100
+
+SCREEN_PROMPT = """This video has NO audio. Tamil subtitles are shown on the screen (burned into the picture).
+Read EVERY subtitle exactly as shown, with the time it appears and disappears (times relative to the start of THIS clip).
+For each subtitle decide WHICH character speaks it (use who is on screen and the story), and their gender / age.
+{roster}
+Return ONLY JSON:
+{{"characters":[{{"id":"C1","gender":"male|female","age":"child|young|adult|elder","pitch":"low|mid|high","tone":"very short note"}}],
+ "lines":[{{"start":"MM:SS.s","end":"MM:SS.s","speaker":"C1","tamil":"subtitle text exactly as shown","emotion":"neutral|happy|sad|angry|scared|shout|whisper|calm"}}]}}
+The SAME person must ALWAYS keep the SAME id. Do not invent lines that are not on screen. Skip on-screen titles/credits that are not dialogue."""
+
+
+def screen_script(video):
+    """Subtitle track illa (video-la ottiyirukku) -> Gemini screen-la irukkura Tamil subtitle-a padichu script aakkum."""
+    proxy = make_proxy(video)
+    total = duration(proxy)
+    step = CHUNK_MIN * 60
+    chars, lines = {}, []
+    n = max(1, int(np.ceil(total / step)))
+    for i in range(n):
+        check_cancel()
+        off = i * step
+        _P(f"👁️ Screen-ல இருக்கிற subtitle-ஐ படிக்கிறேன் ({i + 1}/{n})", 8 + 22 * i / n)
+        clip = os.path.join(WORK, f"scr_chunk_{i}.mp4")
+        cut_clip(proxy, off, step, clip)
+        roster = ""
+        if chars:
+            roster = "Characters known from earlier clips (keep ids, add new ids only for new people):\n" + json.dumps(chars, ensure_ascii=False)
+        data = None
+        for attempt in range(3):
+            try:
+                for _ in range(max(1, len(KEYS)) * 2):
+                    try:
+                        f = upload_wait(clip)
+                        resp = gen([f, SCREEN_PROMPT.format(roster=roster)],
+                                   types.GenerateContentConfig(response_mime_type="application/json", temperature=0.3), what="screen-sub")
+                        try:
+                            client.files.delete(name=f.name)
+                        except Exception:  # noqa
+                            pass
+                        data = parse_json(resp.text)
+                        break
+                    except KeyRotated:
+                        continue
+                if data:
+                    break
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                print(f"  screen chunk {i + 1} fail (try {attempt + 1}/3): {str(e)[:150]}")
+                time.sleep(5)
+        if not data:
+            continue
+        for c in data.get("characters", []):
+            if "id" in c:
+                chars.setdefault(c["id"], {k: v for k, v in c.items()})
+        for ln in data.get("lines", []):
+            try:
+                s_, e_ = ts_to_sec(ln["start"]) + off, ts_to_sec(ln["end"]) + off
+                t_ = str(ln.get("tamil", "")).strip()
+                if t_ and e_ > s_:
+                    lines.append({"start": round(s_, 2), "end": round(e_, 2), "speaker": str(ln.get("speaker", "C1")), "original": "",
+                                  "english": "", "tamil": t_, "to": "", "scene": "", "emotion": ln.get("emotion", "neutral") or "neutral"})
+            except Exception:  # noqa
+                continue
+    lines.sort(key=lambda x: x["start"])
+    for sp in {l["speaker"] for l in lines}:
+        chars.setdefault(sp, {"id": sp, "gender": "male", "age": "adult", "pitch": "mid", "tone": "neutral"})
+    return {"characters": chars, "lines": lines, "tamil_done": True}
+
+
+def _bgm_files():
+    out = []
+    for ext in ("mp3", "wav", "m4a", "ogg", "flac", "aac", "opus"):
+        out += glob.glob(os.path.join(BGM_DIR, f"*.{ext}")) + glob.glob(os.path.join(BGM_DIR, f"*.{ext.upper()}"))
+    return sorted(set(out))
+
+
+def synth_bgm(total, mood="up"):
+    """Royalty-free BGM-a numpy-la thaanaaga uruvaakkum (pad + bass + arpeggio + mella beat). mood: up = ookkam tharum | sad = mella sogam."""
+    sr = BGM_SR
+    bpm = 96 if mood == "up" else 70
+    beat = 60.0 / bpm
+    bar = 4 * beat
+    n = int((total + 3) * sr)
+    out = np.zeros((n, 2), dtype=np.float32)
+    # (root midi, chord tones) - up: C G Am F | sad: Am F C G
+    prog = [(48, (0, 4, 7)), (43, (0, 4, 7)), (45, (0, 3, 7)), (41, (0, 4, 7))] if mood == "up" else \
+           [(45, (0, 3, 7)), (41, (0, 4, 7)), (48, (0, 4, 7)), (43, (0, 4, 7))]
+
+    def hz(m):
+        return 440.0 * 2 ** ((m - 69) / 12.0)
+
+    def put(start, w, gl=1.0, gr=1.0):
+        s = int(start * sr)
+        if s >= n:
+            return
+        e = min(n, s + len(w))
+        out[s:e, 0] += w[: e - s] * gl
+        out[s:e, 1] += w[: e - s] * gr
+
+    nb = int(np.ceil((total + 3) / bar))
+    tb = np.arange(int((bar + 0.6) * sr)) / sr
+    env_pad = np.minimum(tb / 0.5, 1.0) * np.clip((bar + 0.5 - tb) / 0.6, 0, 1)
+    ta = np.arange(int(0.9 * sr)) / sr
+    tk = np.arange(int(0.22 * sr)) / sr
+    kick = (np.sin(2 * np.pi * (50 * tk + 70 * (1 - np.exp(-tk * 30)) / 30)) * np.exp(-tk * 22)).astype(np.float32)
+    rng = np.random.default_rng(3)
+    for b in range(nb):
+        root, tones = prog[b % 4]
+        t0 = b * bar
+        pad = np.zeros(len(tb), dtype=np.float32)
+        for tn in tones:
+            f = hz(root + 12 + tn)
+            pad += np.sin(2 * np.pi * f * 1.003 * tb) + np.sin(2 * np.pi * f * 0.997 * tb)
+        put(t0, (pad * env_pad * 0.045).astype(np.float32), 1.0, 1.0)
+        bass = np.sin(2 * np.pi * hz(root - 12) * tb) * env_pad * 0.16
+        put(t0, bass.astype(np.float32), 1.0, 1.0)
+        pat = (0, 1, 2, 1, 0, 1, 2, 1) if mood == "up" else (0, 2, 1, 2, 0, 2, 1, 2)
+        for k, pi in enumerate(pat):
+            f = hz(root + 24 + tones[pi])
+            w = (np.sin(2 * np.pi * f * ta) + 0.35 * np.sin(2 * np.pi * 2 * f * ta)) * np.exp(-ta * 5.5) * 0.07
+            pan = 0.65 + 0.35 * (k % 2)
+            put(t0 + k * beat / 2, w.astype(np.float32), pan, 1.65 - pan)
+        if mood == "up":
+            for kb in (0, 2):
+                put(t0 + kb * beat, kick * 0.22, 1.0, 1.0)
+            for kh in range(4):                                # mella hi-hat (offbeat)
+                nz = np.diff(rng.standard_normal(int(0.05 * sr) + 1)).astype(np.float32) * np.exp(-np.arange(int(0.05 * sr)) / (0.012 * sr))
+                put(t0 + (kh + 0.5) * beat, nz * 0.035, 0.9, 0.9)
+    out = out[: int((total + 1) * sr)]
+    fi, fo = int(2.0 * sr), int(3.0 * sr)
+    out[:fi] *= np.linspace(0, 1, fi, dtype=np.float32)[:, None]
+    out[-fo:] *= np.linspace(1, 0, fo, dtype=np.float32)[:, None]
+    pk = float(np.abs(out).max())
+    return (out * (0.9 / pk)).astype(np.float32) if pk > 0 else out
+
+
+def load_bgm_file(path, total):
+    """bgm/ folder paattu-a stereo 44.1k-aa eduththu video neelam varai loop pannum."""
+    r = subprocess.run(["ffmpeg", "-v", "error", "-stream_loop", "-1", "-i", path, "-t", f"{total + 1:.2f}", "-ac", "2",
+                        "-ar", str(BGM_SR), "-f", "f32le", "-"], capture_output=True)
+    x = np.frombuffer(r.stdout, dtype=np.float32)
+    x = x[: len(x) // 2 * 2].reshape(-1, 2).copy()
+    if len(x) < BGM_SR:
+        raise RuntimeError("BGM file padikka mudiyala")
+    fi, fo = int(1.5 * BGM_SR), int(3.0 * BGM_SR)
+    x[:fi] *= np.linspace(0, 1, fi, dtype=np.float32)[:, None]
+    x[-fo:] *= np.linspace(1, 0, fo, dtype=np.float32)[:, None]
+    pk = float(np.abs(x).max())
+    return x * (0.9 / pk) if pk > 0 else x
+
+
+def build_bgm(total, lines):
+    import random as _rnd
+    files = _bgm_files()
+    if files:
+        pick = _rnd.choice(files)
+        try:
+            print(f"  🎵 BGM: {os.path.basename(pick)} (bgm folder)")
+            return load_bgm_file(pick, total), os.path.basename(pick)
+        except Exception as e:  # noqa
+            print("  bgm file fail -> thaanaaga uruvaakkuren:", str(e)[:120])
+    sad = sum(1 for l in lines if l.get("emotion") in ("sad", "scared", "whisper"))
+    mood = "sad" if lines and sad / len(lines) > 0.4 else "up"
+    print(f"  🎵 BGM thaanaaga uruvaakkapattathu (mood: {mood})")
+    return synth_bgm(total, mood), f"auto ({'mella sogam' if mood == 'sad' else 'ookkam tharum'})"
+
+
+def mix_silent(total, lines, audios, bgm):
+    """Kural (24k mono) + BGM (44.1k stereo) -> 44.1k stereo wav. Pesura idathula BGM thaanaaga kuraiyum."""
+    from scipy.signal import resample_poly
+    sr = BGM_SR
+    n = len(bgm)
+    voice = np.zeros(n, dtype=np.float32)
+    duck = np.ones(int(n / (sr * 0.01)) + 2, dtype=np.float32)          # 10ms alavula gain
+    g_low = 10 ** (-SIL_DUCK_DB / 20.0)
+    for idx, (ln, a) in enumerate(zip(lines, audios)):
+        if a is None or len(a) < int(0.1 * SR):
+            continue
+        a = a.astype(np.float32)
+        act = a[np.abs(a) > 0.01]
+        rms = float(np.sqrt((act ** 2).mean())) if len(act) else 0.0
+        if rms > 1e-4:
+            a = np.clip(a * float(np.clip(SIL_VOICE_RMS / rms, 0.3, 4.0)), -0.95, 0.95)
+        if idx + 1 < len(lines):                                          # adutha vari-oda romba overlap -> mella fade-out
+            lim = int((lines[idx + 1]["start"] + 0.35 - ln["start"]) * SR)
+            if 0.3 * SR < lim < len(a):
+                a = a[:lim].copy()
+                fo = min(int(0.08 * SR), len(a) // 2)
+                a[-fo:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))).astype(np.float32)
+        w = resample_poly(a, 147, 80).astype(np.float32)                  # 24000 -> 44100
+        s = int(ln["start"] * sr)
+        e = min(n, s + len(w))
+        if s < n and e > s:
+            voice[s:e] += w[: e - s]
+            duck[int(s / (sr * 0.01)): int(e / (sr * 0.01)) + 1] = g_low
+    k = 25                                                                # 0.25s smooth
+    sm = np.convolve(duck, np.ones(k, dtype=np.float32) / k, mode="same")
+    for i in range(len(sm)):
+        a0, a1 = int(i * sr * 0.01), int((i + 1) * sr * 0.01)
+        if a0 >= n:
+            break
+        bgm[a0:a1] *= sm[i]
+    mix = bgm * SIL_BGM_VOL + voice[:, None] * VOICE_VOLUME
+    pk = float(np.abs(mix).max())
+    if pk > 0.95:
+        mix *= 0.95 / pk
+    path = os.path.join(WORK, "silent_mix.wav")
+    x16 = (np.clip(mix, -1, 1) * 32767).astype(np.int16)
+    with wave.open(path, "wb") as w_:
+        w_.setnchannels(2)
+        w_.setsampwidth(2)
+        w_.setframerate(sr)
+        w_.writeframes(x16.tobytes())
+    return path
+
+
+def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None):
+    """Audio / BGM illaadha, Tamil subtitle mattum irukkura video -> subtitle-a ovvoru character-kum ORE kural-la pesa vechchu + BGM serththu
+    audio-oda video tharum. (Bot-la 'Silent video' button idhai kooppidum)"""
+    global WORK, OUTPUT_VIDEO, CANCEL, _P, VOICE_MODE, OMNI_ENABLE
+    CANCEL = cancel if cancel is not None else threading.Event()
+
+    def _P(msg=None, pct=None):  # noqa: F811
+        try:
+            progress(msg, pct)
+        except TypeError:
+            progress(msg)
+        except Exception:  # noqa
+            pass
+    WORK = os.path.join(job_dir, "work")
+    fmt = "mkv" if str(fmt).lower() == "mkv" else "mp4"
+    OUTPUT_VIDEO = os.path.join(job_dir, f"dubbed_silent.{fmt}")
+    os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
+    old = (VOICE_MODE, OMNI_ENABLE)
+    VOICE_MODE, OMNI_ENABLE = "fixed", False                 # clone illa: ovvoru character-kum nilaiyaana kural
+    try:
+        REPORT.clear()
+        SUBS.clear()
+        SONGS[:] = []
+        total = duration(video)
+        _P(f"🔇 Silent video: {total / 60:.1f} நிமிடம். Subtitle தேடுறேன்...", 5)
+        script, screen = None, False
+        found = find_input_subs(video)
+        try:
+            if found["ta"]:
+                script = script_from_subs(video, found["ta"][1], "ta", found["en"][1] if found["en"] else None)
+            elif found["en"]:
+                script = script_from_subs(video, found["en"][1], "en", None)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            print("  subtitle script fail:", str(e)[:150])
+        if not script or not script.get("lines"):
+            progress("ℹ️ Subtitle track கிடைக்கல -> screen-ல ஒட்டியிருக்கிற subtitle-ஐ Gemini படிக்கும்.")
+            script, screen = screen_script(video), True
+        if not script["lines"]:
+            raise RuntimeError("Subtitle எதுவும் கிடைக்கல (track-உம் இல்ல, screen-ல படிக்கவும் முடியல).")
+        lines, chars = script["lines"], script["characters"]
+        ev = assign_edge_voices(chars, "ta")
+        progress("🎤 குரல்கள்: " + ", ".join(f"{c}={v[0].split('-')[-1].replace('Neural', '')}" for c, v in ev.items()))
+        _P(f"{len(lines)} வரிகள், {len(chars)} characters. குரல் உருவாக்குறேன்...", 32)
+        texts = [str(l.get("tamil", "")) for l in lines]
+        audios = step_tts(script, texts, "ta", 32, 80)
+        if STATS.get("tts_failed"):
+            progress(f"⚠️ {STATS['tts_failed']} வரிகளுக்கு குரல் வரல. மறுபடி அனுப்பிப் பாருங்க.")
+        _P("🎵 BGM தயார் பண்றேன்...", 82)
+        bgm, bgm_name = build_bgm(total, lines)
+        _P("🎬 குரல் + BGM கலக்கிறேன்...", 88)
+        mixwav = mix_silent(total, lines, audios, bgm)
+        del bgm
+        inputs = ["-i", video, "-i", mixwav]
+        maps = ["-map", "0:v:0", "-map", "1:a:0"]
+        sub_args = []
+        if not screen:                                       # subtitle track-a (neram + Tamil text) video-la serkkum
+            try:
+                srt = write_srt(lines, texts, audios, "ta")
+                inputs += ["-i", srt]
+                maps += ["-map", "2:0"]
+                sub_args = ["-c:s", "srt" if fmt == "mkv" else "mov_text", "-metadata:s:s:0", "language=tam",
+                            "-metadata:s:s:0", "title=Tamil", "-disposition:s:0", "default"]
+            except Exception as e:  # noqa
+                print("  subtitle track fail:", str(e)[:120])
+        tail = [] if fmt == "mkv" else ["-movflags", "+faststart"]
+        base = ["ffmpeg", "-y", "-v", "error"] + inputs + maps
+        aud = ["-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-metadata:s:a:0", "language=tam",
+               "-metadata:s:a:0", "title=Tamil Voice + BGM", "-disposition:a:0", "default", "-t", f"{total:.3f}"]
+        r = subprocess.run(base + ["-c:v", "copy"] + aud + sub_args + tail + [OUTPUT_VIDEO], capture_output=True, text=True)
+        if r.returncode != 0:
+            print("  copy fail, re-encode:", r.stderr[-200:])
+            r = subprocess.run(base + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"] + aud + sub_args + tail
+                               + [OUTPUT_VIDEO], capture_output=True, text=True)
+            if r.returncode != 0 and sub_args:               # subtitle container-ku set aagala -> subtitle illaama
+                base2 = ["ffmpeg", "-y", "-v", "error", "-i", video, "-i", mixwav, "-map", "0:v:0", "-map", "1:a:0"]
+                r = subprocess.run(base2 + ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p"] + aud + tail
+                                   + [OUTPUT_VIDEO], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise RuntimeError("ffmpeg mux fail: " + r.stderr[-300:])
+        progress(f"📊 {len(lines)} வரிகள் | குரல்: edge-tts நிலையான குரல் | BGM: {bgm_name} | subtitle: "
+                 f"{'screen-ல இருந்து' if screen else 'track-ல இருந்து'}")
+        print(f"\nMudinjadhu -> {OUTPUT_VIDEO}")
+        return OUTPUT_VIDEO
+    finally:
+        VOICE_MODE, OMNI_ENABLE = old
+
+
 if __name__ == "__main__":
     video = find_video()
     dub(video, OUT_DIR, langs=[x for x in os.environ.get("DUB_LANGS", "ta").split(",") if x])
