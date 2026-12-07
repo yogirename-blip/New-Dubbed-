@@ -1444,7 +1444,7 @@ def load_external_script(path):
 
 
 # ------------------- English subtitle-first mode (SUB_FIRST) -------------------
-SUB_POLISH = os.environ.get("SUB_POLISH", "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
+SUB_POLISH = os.environ.get("SUB_POLISH", "0" if os.environ.get("DUB_FAITHFUL", "1") != "0" else "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
 SUB_FIRST = os.environ.get("SUB_FIRST", "1") != "0"        # input-la English subtitle irundhaa adhaiye script-aa edukkum (transcribe / gap-fill thevai illa)
 KEEP_ORIG_SUBS = os.environ.get("KEEP_ORIG_SUBS", "1") != "0"   # asal (English) subtitle track-a output-lum vechukkum
 _TEXT_SUB = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
@@ -1910,6 +1910,35 @@ Return ONLY JSON: {{"lines":[{{"id":0,"text":"..."}}]}} with EVERY id exactly on
 
 INPUT:
 {items}"""
+
+
+# ---- FAITHFUL (default ON): வசனம் மாறாம அசல் அர்த்தத்தோட டப் பண்ண ----
+DUB_FAITHFUL = os.environ.get("DUB_FAITHFUL", "1") != "0"
+FAITHFUL_BLOCK = """FAITHFUL DUBBING (this rule OVERRIDES any 'adapt' / 'rewrite' / 'shorten' advice above):
+This is a dub of an existing video, so the Tamil must say EXACTLY what the original line says, in natural spoken Tamil.
+- Keep every fact, name, number, question/statement type, and the speaker's attitude. Same meaning, same order of ideas.
+- Do NOT add new information, jokes, explanations or emotion that is not in the original. Do NOT drop an idea. Do NOT merge or reorder sentences.
+- Translate sentence by sentence. Prefer the plain, common spoken word over a fancy one. Keep proper names as they are.
+- Only change the grammar to spoken style (வந்தேன்->வந்தேன், இருக்கிறது->இருக்கு). If the line is too long for the time,
+  first drop fillers/repeated words; never change the meaning to make it shorter.
+"""
+
+
+def _inject_faithful():
+    global SCRIPT_PROMPT, POLISH_PROMPT, SUB_SCRIPT_PROMPT, SUB_TA_PROMPT, TRANSLATE_PROMPT
+    if not DUB_FAITHFUL:
+        return
+    for name, anchor in (("SCRIPT_PROMPT", "Speakers: use the video"), ("SUB_SCRIPT_PROMPT", "Speakers: use stable IDs"),
+                         ("SUB_TA_PROMPT", "Speakers: use stable IDs"), ("TRANSLATE_PROMPT", "Rules:\n- Write ONLY"),
+                         ("POLISH_PROMPT", "Rules:\n- Spoken forms")):
+        v = globals().get(name)
+        if v and anchor in v and "FAITHFUL DUBBING" not in v:
+            globals()[name] = v.replace(anchor, FAITHFUL_BLOCK + "\n" + anchor, 1)
+        elif v and "FAITHFUL DUBBING" not in v:
+            globals()[name] = v + "\n\n" + FAITHFUL_BLOCK.replace("{", "(").replace("}", ")")
+
+
+_inject_faithful()
 
 
 def in_script(text, rng):
@@ -2504,6 +2533,7 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
             mask = None
     ref_text = LANGS[lang]["ref"]
     first_edge = LANGS[lang]["edge"]["male"][0]
+    OMNI["ctx"] = dict(chars=chars, lines=lines, mask=mask, voc=voc, edge_voices=edge_voices, lang=lang)   # வரி பேசும்போது reference இல்லன்னா அப்பவே உருவாக்க
     for cid in chars:
         path = os.path.join(WORK, f"ref_{cid}.wav")
         got = None
@@ -2742,10 +2772,54 @@ def knn_pick(a, cid, text, lang):
         return a
 
 
+def omni_ensure_ref(cid):
+    """இந்த character-க்கு reference குரல் இல்லன்னா (speaker ID மாறியிருக்கலாம் / clip கிடைக்கல) அப்பவே உருவாக்கும்.
+    முன்னாடி இங்க None வந்து OmniVoice-ஐ சத்தமில்லாம தவிர்த்துட்டு Gemini/edge பொது குரலுக்கு போயிடும் (அதான் ரோபோ குரல்)."""
+    if cid is None:
+        return None
+    if OMNI["refs"].get(cid):
+        return OMNI["refs"][cid]
+    ctx = OMNI.get("ctx") or {}
+    lang = ctx.get("lang", "ta")
+    got = None
+    try:                                                     # 1) அசல் வீடியோவில் அந்த character பேசின clip
+        if ctx.get("mask") is not None and ctx.get("voc"):
+            pk = pick_reference(cid, ctx["lines"], ctx["mask"], ctx["voc"])
+            if pk is not None:
+                path = os.path.join(WORK, f"ref_{cid}.wav")
+                write_wav(path, pk[0], SR)
+                got = (path, None if REF_TEXT_AUTO else pk[1])
+                print(f"  ref {cid}: (தாமதமா) அசல் குரல் clip {len(pk[0]) / SR:.1f}s")
+    except Exception as e:  # noqa
+        print(f"  ref {cid} late-pick fail: {str(e)[:100]}")
+    if got is None:                                          # 2) edge-tts reference (அந்த மொழியில்)
+        try:
+            ev = (ctx.get("edge_voices") or {}).get(cid) or (LANGS[lang]["edge"]["male"][0], 0)
+            epath = os.path.join(WORK, f"ref_{lang}_{cid}.wav")
+            write_wav(epath, edge_tts_np(LANGS[lang]["ref"], ev), SR)
+            got = (epath, LANGS[lang]["ref"])
+            REPORT["ref_generic"] = REPORT.get("ref_generic", 0) + 1
+            print(f"  ⚠️ {cid}: reference clip இல்ல -> generic reference")
+        except Exception as e:  # noqa
+            print(f"  ref {cid} generic fail: {str(e)[:100]}")
+    if got is None and OMNI["refs"]:                         # 3) கடைசியா: இருக்கிற ஏதாவது ஒரு reference
+        got = next(iter(OMNI["refs"].values()))
+        print(f"  ⚠️ {cid}: வேற character reference பயன்படுத்துறேன்")
+    if got:
+        OMNI["refs"][cid] = got
+    return got
+
+
 def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=False):
     m = OMNI["model"]
     ref = OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
+    if m is not None and ref is None:
+        ref = omni_ensure_ref(cid)
     if m is None or ref is None or time.time() < OMNI["off_until"]:
+        if m is not None and "omni_status" not in REPORT:        # இனி "காரணம் தெரியல" வராது
+            REPORT["omni_status"] = (f"'{cid}' character-க்கு reference குரல் உருவாக்க முடியல (refs: {sorted(map(str, OMNI['refs']))})"
+                                     if ref is None else "OmniVoice தற்காலிகமா நிறுத்தம் (பல தடவை fail)")
+            print("  OmniVoice skip:", REPORT["omni_status"])
         return None
     kw = {}
     if OMNI_PACE == "edge" and ev is not None:
