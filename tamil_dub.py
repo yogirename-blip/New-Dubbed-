@@ -52,12 +52,32 @@ SR           = 24000     # Gemini TTS output sample rate
 # ----------------------------- LANGUAGES ------------------------------------
 # code: name, native name, ISO-639-2 tag (video track language), Unicode range of its script,
 #       edge-tts voices, reference sentence (OmniVoice), spoken-style note for the translator
+TA_SLANG = os.environ.get("TA_SLANG", "mix").strip().lower()      # mix = Chennai + Coimbatore | chennai | coimbatore | off
+_SLANG_COMMON = (
+    "Keep spellings simple so a TTS reads them right; at most ONE regional word per line and many lines need none; never heavy dialect that "
+    "hurts understanding; keep the meaning, emotion and length of the original. Do not give every woman or every elder the same sweet tone.")
+_SLANG_TXT = {
+    "mix": ("REGIONAL FLAVOUR (VERY IMPORTANT): speak like a real Tamil friend from Tamil Nadu who mixes Chennai street talk with a light "
+            "Coimbatore (Kongu) touch, exactly like casual voice messages. "
+            "Chennai touch (friends, fights, shouts, jokes): மச்சி, மச்சான், டேய், செம, வேற லெவல், கலக்கல், பங்காளி, ஒண்ணும் இல்ல டா, சொல்லு டா, விடு மச்சி. "
+            "Coimbatore/Kongu touch (polite, friendly, family, elders, light moments): ஏனுங்க, என்னுங்க, சொல்லுங்க, ஆமாங்க, இல்லீங்க, "
+            "நல்லாருக்குங்க, பாத்துக்கலாம், என்னப்பா, ஏண்டா, அப்பிடியா, தெரியுங்க, வந்துட்டு, கொஞ்சம் பொறுங்க, சரிங்க. "
+            + _SLANG_COMMON),
+    "coimbatore": ("REGIONAL FLAVOUR (VERY IMPORTANT): speak casual Coimbatore (Kongu) Tamil: ஏனுங்க, என்னுங்க, சொல்லுங்க, ஆமாங்க, இல்லீங்க, "
+                   "நல்லாருக்குங்க, பாத்துக்கலாம், என்னப்பா, ஏண்டா, அப்பிடியா, தெரியுங்க, வந்துட்டு, சரிங்க. " + _SLANG_COMMON),
+    "chennai": "",
+    "off": "",
+}
+SLANG_BLOCK = _SLANG_TXT.get(TA_SLANG, _SLANG_TXT["mix"])
+TA_STYLE = ("Casual spoken Tamil (இல்ல, வரேன், பண்றேன், நீங்க, அவங்க), never literary Tamil. "
+            + (SLANG_BLOCK if SLANG_BLOCK else "Chennai street-casual flavour."))
+
 LANGS = {
     "ta": dict(name="Tamil", native="தமிழ்", tag="tam", code="ta", rng=(0x0B80, 0x0BFF), script="Tamil",
                edge={"male": ["ta-IN-ValluvarNeural", "ta-LK-KumarNeural", "ta-MY-SuryaNeural", "ta-SG-AnbuNeural"],
                      "female": ["ta-IN-PallaviNeural", "ta-LK-SaranyaNeural", "ta-MY-KaniNeural", "ta-SG-VenbaNeural"]},
                ref="வணக்கம், நான் உங்க கூட கொஞ்சம் பேசணும். இன்னைக்கு என்ன நடந்துச்சுன்னு சொல்லுங்க, நான் கேக்குறேன்.",
-               style="Casual Chennai spoken Tamil (இல்ல, வரேன், பண்றேன், நீங்க, அவங்க), never literary Tamil."),
+               style=TA_STYLE),
     "te": dict(name="Telugu", native="తెలుగు", tag="tel", code="te", rng=(0x0C00, 0x0C7F), script="Telugu",
                edge={"male": ["te-IN-MohanNeural"], "female": ["te-IN-ShrutiNeural"]},
                ref="నమస్కారం, నేను మీతో కొంచెం మాట్లాడాలి. ఈ రోజు ఏం జరిగిందో చెప్పండి, నేను వింటున్నాను.",
@@ -723,6 +743,14 @@ Return ONLY JSON: {{"lines":[{{"id":0,"tamil":"..."}}]}} with EVERY id exactly o
 INPUT:
 {items}"""
 
+
+if SLANG_BLOCK:
+    _k1 = "dialogue in Tamil-dubbed movies. NEVER literary/formal Tamil (sentamil)."
+    if _k1 in SCRIPT_PROMPT:
+        SCRIPT_PROMPT = SCRIPT_PROMPT.replace(_k1, _k1 + "\n" + SLANG_BLOCK, 1)
+    _k2 = "STYLE REFERENCE - this is exactly how the audience talks"
+    if _k2 in POLISH_PROMPT:
+        POLISH_PROMPT = POLISH_PROMPT.replace(_k2, SLANG_BLOCK + "\n\n" + _k2, 1)
 
 TEXT_MODELS = []
 for _m in [os.environ.get("GEMINI_TEXT_MODEL"), TEXT_MODEL,
@@ -2554,8 +2582,9 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
 
 # ------------------- kNN-VC: asal nadigar kural-ukku mari (free, MIT) -------------------
 KNN_VC = os.environ.get("KNN_VC", "1") != "0"                       # OmniVoice kural-ai asal nadigar kural-ukku maatrum (torch.hub: bshall/knn-vc)
-KNN_MIN_SEC = float(os.environ.get("KNN_MIN_SEC", "20"))           # character-oda suththamaana asal pechu idhukkum kammi na kNN-VC use pannaadhu
-KNN_MAX_SEC = float(os.environ.get("KNN_MAX_SEC", "150"))          # matching set max neram
+KNN_MIN_SEC = float(os.environ.get("KNN_MIN_SEC", "8"))           # character-oda suththamaana asal pechu idhukkum kammi na kNN-VC use pannaadhu
+KNN_MAX_SEC = float(os.environ.get("KNN_MAX_SEC", "150"))
+KNN_MIN_LINE = float(os.environ.get("KNN_MIN_LINE", "0.5"))        # kuttu varigalum matching set-ku (kuttu video-la clean pechu kammi)          # matching set max neram
 KNN_TOPK = int(os.environ.get("KNN_TOPK", "4"))
 KNN_MIN_GAIN = float(os.environ.get("KNN_MIN_GAIN", "0.04"))        # speaker similarity idhukku mela munnera na mattum maatrum
 KNN = {"model": None, "tried": False, "sets": {}, "cent": {}}
@@ -2589,7 +2618,7 @@ def knn_prepare(chars, lines, mask, voc):
             segs, tot = [], 0.0
             for ln in sorted([l for l in lines if l.get("speaker") == cid], key=lambda l: -(l["end"] - l["start"])):
                 d = ln["end"] - ln["start"]
-                if d < 0.8 or any(o["start"] < ln["end"] and o["end"] > ln["start"] for o in others):
+                if d < KNN_MIN_LINE or any(o["start"] < ln["end"] and o["end"] > ln["start"] for o in others):
                     continue
                 a_, b_ = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
                 if b_ <= a_ or float(mask[a_:b_].mean()) < 0.6:
@@ -2598,6 +2627,7 @@ def knn_prepare(chars, lines, mask, voc):
                 tot += d
                 if tot >= KNN_MAX_SEC:
                     break
+            STATS.setdefault("clean_sec", {})[cid] = round(tot, 1)
             if tot < KNN_MIN_SEC:
                 print(f"  kNN-VC {cid}: asal pechu {tot:.0f}s mattum (<{KNN_MIN_SEC:.0f}s) -> OmniVoice kural appadiye")
                 continue
@@ -4151,7 +4181,18 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if STATS.get("pauses_fixed"):
             rep_.append(f"{STATS['pauses_fixed']} நடு இடைவெளி சரி")
         if STATS.get("sims"):
-            rep_.append("குரல் ஒற்றுமை: " + ", ".join(f"{c} {float(np.mean(v)):.2f}" for c, v in STATS["sims"].items()))
+            _weak = []
+            _sims = []
+            for c, v in STATS["sims"].items():
+                m_ = float(np.mean(v))
+                if m_ < 0.45:
+                    _weak.append(c)
+                    _sims.append(f"{c} {m_:.2f} ⚠️(தெளிவான அசல் பேச்சு {STATS.get('clean_sec', {}).get(c, 0):.0f}s)")
+                else:
+                    _sims.append(f"{c} {m_:.2f}")
+            rep_.append("குரல் ஒற்றுமை: " + ", ".join(_sims))
+            if _weak:
+                rep_.append("⚠️ " + ", ".join(_weak) + ": அசல் தெளிவான பேச்சு கம்மி (மத்தவங்க குரல் கலந்திருக்கு) -> குரல் சரியா match ஆகல. நீளமான வீடியோ / அந்த கேரக்டர் தனியா பேசுற இடம் இருந்தா சரியாகும்")
         if REPORT.get("verify"):
             rep_.append(f"speaker check: {REPORT['verify']}")
         if REPORT.get("whisper_lines"):
