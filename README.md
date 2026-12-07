@@ -101,3 +101,10 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - Ovvoru variyum `VOICE_BEST_OF=3` seed uruvaakki asal kural-oda speaker similarity adhigamaa irukkura-dhai edukkum (sim >= `VOICE_GOOD_SIM` 0.68 na udane). `VOICE_MIN_SIM` 0.35 -> 0.50, `VOICE_TRIES` 6.
 - Reference clip neelam kammiyaa irundhaa adhe kural-oda vera clean clip-galai serththu `REF_LONG_SEC=8`s varai neelamaakkum.
 - Telegram report-la "குரல் ஒற்றுமை: C1 0.62, C2 0.55" (1.0 = asal kural). 0.5-kku kezhe irundhaa clone weak.
+
+## ⚡ Fix 5: English subtitle-first mode (vegamaana script)
+- Input video-la **English subtitle track** (alladhu video-kooda `.srt` file) irundhaa, adhaiye script-aa edukkum (`SUB_FIRST=1`): text + neram correct, transcribe / gap-fill / 3 pass thevai illa.
+- Gemini-ku video + subtitle anuppi **ORE call-la**: yaaru pesuraanga (character), emotion, yaarukku, Tamil dub line (neram budget-oda) -> work vegamaa mudiyum, varigal miss aagaadhu.
+- Music / [sound effect] / ♪ varigal neekkapadum; '- A / - B' dialogue rendu perukku pirikkum.
+- Tamil subtitle output-la serkkaadhu (`SUBTITLES=0` default); asal English subtitle track output-lum appadiyae irukkum (`KEEP_ORIG_SUBS=1`).
+- Subtitle illaina pazhaya Gemini mode thaan.
