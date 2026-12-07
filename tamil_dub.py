@@ -1225,6 +1225,243 @@ def load_external_script(path):
     return {"characters": chars, "lines": lines, "tamil_done": md_mode, "external": True, "songs": songs_out}
 
 
+
+# ------------------- English subtitle-first mode (SUB_FIRST) -------------------
+SUB_FIRST = os.environ.get("SUB_FIRST", "1") != "0"        # input-la English subtitle irundhaa adhaiye script-aa edukkum (transcribe / gap-fill thevai illa)
+KEEP_ORIG_SUBS = os.environ.get("KEEP_ORIG_SUBS", "1") != "0"   # asal (English) subtitle track-a output-lum vechukkum
+_TEXT_SUB = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
+_STYLE_BLOCK = SCRIPT_PROMPT[SCRIPT_PROMPT.index("Tamil style (VERY IMPORTANT)"): SCRIPT_PROMPT.index("Speakers:")]
+
+SUB_SCRIPT_PROMPT = """You are a professional dubbing scriptwriter for Tamil movies and web series. Watch and listen to this video clip.
+
+Below are the ORIGINAL English subtitles of this clip with their exact timing. The text and timing are CORRECT: do NOT add, remove,
+merge, split or retime any line. For EVERY subtitle id decide who speaks it (use the video: who is on screen, who is talking, and the voices),
+the emotion, who it is said to, and write the Tamil dubbing line.
+
+""" + _STYLE_BLOCK + """
+TIME FIT: each item has "sec" and "max_chars". The Tamil MUST be at most max_chars characters (spoken in "sec" seconds at a relaxed speed);
+if longer the actor has to rush and sounds like reciting. Cut words, keep the meaning and attitude. Use prev/next only to understand the scene.
+EMOTION: judge from the video (face, body, situation) AND the voice, per line.
+
+Speakers: use stable IDs like C1, C2, C3. The same person must ALWAYS get the same ID.
+{roster}
+
+SUBTITLES (id, sec, max_chars, en):
+{items}
+
+Return ONLY JSON:
+{{
+ "characters": [ {{"id":"C1","gender":"male|female","age":"child|young|adult|elder","pitch":"low|mid|high",
+                   "tone":"short English description of voice/personality",
+                   "look":"short English note: face/hair/clothes/role so the same person is recognised in later clips","is_new":true}} ],
+ "lines": [ {{"id":0,"speaker":"C1","tamil":"colloquial Tamil","to":"who they are talking to and relation, e.g. 'C2 (friend)'",
+              "scene":"very short English note","emotion":"neutral|angry|sad|happy|scared|whisper|shout|calm"}} ]
+}}
+Every id exactly once. Only list characters that appear in this clip in "characters"."""
+
+
+def _clean_sub_text(t):
+    t = re.sub(r"\{\\[^}]*\}", "", t)                       # ASS {\an8}
+    t = re.sub(r"<[^>]+>", "", t).replace("\\N", "\n").replace("\\n", "\n")
+    t = re.sub(r"&nbsp;", " ", t)
+    return t.strip()
+
+
+def parse_srt_text(raw):
+    """SRT text -> [{start,end,text}] (music / sound-effect / paattu varigal neekki, '- A / - B' dialogue-a pirikkum)."""
+    items = []
+    for blk in re.split(r"\n\s*\n", raw.replace("\r", "").strip()):
+        rows = [r for r in blk.split("\n") if r.strip()]
+        k = next((i for i, r in enumerate(rows) if "-->" in r), None)
+        if k is None:
+            continue
+        m = re.match(r"\s*(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)", rows[k])
+        if not m:
+            continue
+        g = [int(x) for x in m.groups()]
+        st = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / (10 ** len(m.group(4)))
+        en = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / (10 ** len(m.group(8)))
+        txt_rows = [_clean_sub_text(r) for r in rows[k + 1:]]
+        txt_rows = [r for r in txt_rows if r]
+        if not txt_rows or en - st < 0.25:
+            continue
+        parts, cur = [], []
+        for r in txt_rows:                                   # '- Hi' / '- Hello' = rendu per
+            if re.match(r"^[-–—]\s*\S", r) and cur:
+                parts.append(" ".join(cur)); cur = []
+            cur.append(re.sub(r"^[-–—]\s*", "", r))
+        if cur:
+            parts.append(" ".join(cur))
+        parts = [re.sub(r"\s+", " ", x).strip() for x in parts]
+        keep = []
+        for x in parts:
+            if not x or "♪" in x or "♫" in x:
+                continue
+            if re.fullmatch(r"[\[\(][^\]\)]*[\]\)]\s*[:.]?", x):    # [door slams] (sighs)
+                continue
+            x = re.sub(r"^[\[\(][^\]\)]*[\]\)]\s*", "", x).strip()    # [Man] Hello -> Hello
+            x = re.sub(r"^[A-Z][A-Z .]{1,20}:\s*", "", x).strip()     # MAN: Hello
+            if x:
+                keep.append(x)
+        if not keep:
+            continue
+        tot = sum(len(x) for x in keep) or 1
+        t0 = st
+        for x in keep:
+            d = (en - st) * len(x) / tot
+            items.append({"start": round(t0, 2), "end": round(t0 + d, 2), "text": x})
+            t0 += d
+    items.sort(key=lambda x: x["start"])
+    out = []
+    for it in items:
+        if out and out[-1]["text"] == it["text"] and it["start"] - out[-1]["end"] < 0.3:
+            out[-1]["end"] = it["end"]
+            continue
+        out.append(it)
+    return out
+
+
+def find_input_subs(video):
+    """Input video-la (alladhu job folder-la subs_en.srt / *.srt) English subtitle irundhaa edukkum -> [{start,end,text}] (illaina [])."""
+    try:
+        raw = None
+        side = [f for f in glob.glob(os.path.join(os.path.dirname(os.path.abspath(video)), "*.srt")) if "dubbed" not in os.path.basename(f)]
+        if side:
+            raw = open(sorted(side)[0], encoding="utf-8", errors="ignore").read()
+            print(f"  external subtitle file: {os.path.basename(sorted(side)[0])}")
+        else:
+            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+                                "stream=index,codec_name:stream_tags=language,title", "-of", "json", video],
+                               capture_output=True, text=True)
+            streams = json.loads(r.stdout or "{}").get("streams", [])
+            cands = []
+            for st_ in streams:
+                if st_.get("codec_name") not in _TEXT_SUB:
+                    continue
+                tg = {k.lower(): str(v).lower() for k, v in (st_.get("tags") or {}).items()}
+                lang, title = tg.get("language", ""), tg.get("title", "")
+                if lang in ("tam", "ta") or "tamil" in title:
+                    continue                                  # munnaadi nam podda Tamil track-a edukkaadhu
+                score = 2 if (lang in ("eng", "en") or "english" in title) else (1 if lang in ("", "und") else 0)
+                if score:
+                    cands.append((score, st_["index"]))
+            if not cands:
+                return []
+            idx = sorted(cands, key=lambda c: (-c[0], c[1]))[0][1]
+            tmp = os.path.join(WORK, "input_subs.srt")
+            rr = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", video, "-map", f"0:{idx}", "-f", "srt", tmp], capture_output=True)
+            if rr.returncode != 0 or not os.path.exists(tmp):
+                return []
+            raw = open(tmp, encoding="utf-8", errors="ignore").read()
+        items = parse_srt_text(raw)
+        if len(items) < 3 or sum(1 for x in items if re.search(r"[A-Za-z]", x["text"])) < 0.6 * len(items):
+            return []                                         # English alla / romba kuraivu -> Gemini mode
+        return items
+    except Exception as e:  # noqa
+        print("  subtitle read fail:", str(e)[:120])
+        return []
+
+
+def _run_sub_clip_once(clip, off, chars, items):
+    f = upload_wait(clip)
+    roster = ""
+    if chars:
+        roster = ("Characters already known from earlier clips. The SAME person must ALWAYS keep the SAME id. Match by face, "
+                  "clothes/look, voice and role. Create a NEW id ONLY for a person who clearly never appeared before:\n"
+                  + json.dumps(chars, ensure_ascii=False))
+    rows = []
+    for i, it in enumerate(items):
+        sec = it["end"] - it["start"]
+        rows.append({"id": i, "sec": round(sec, 1), "max_chars": max(6, int(sec * 11)), "en": it["text"],
+                     "prev": items[i - 1]["text"] if i else "", "next": items[i + 1]["text"] if i + 1 < len(items) else ""})
+    prompt = SUB_SCRIPT_PROMPT.format(roster=roster, items=json.dumps(rows, ensure_ascii=False))
+    resp = gen([f, prompt], types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5), what="script")
+    try:
+        client.files.delete(name=f.name)
+    except Exception:  # noqa
+        pass
+    data = parse_json(resp.text)
+    for c in data.get("characters", []):
+        if "id" in c:
+            chars.setdefault(c["id"], {k: v for k, v in c.items() if k != "is_new"})
+    got = {}
+    for ln in data.get("lines", []):
+        try:
+            got[int(ln["id"])] = ln
+        except Exception:  # noqa
+            continue
+    return got
+
+
+def run_sub_clip(clip, off, chars, items):
+    for _ in range(max(1, len(KEYS)) * 2):
+        try:
+            return _run_sub_clip_once(clip, off, chars, items)
+        except KeyRotated:
+            continue
+    raise RuntimeError("ellaa Gemini key-um quota theernthuchu")
+
+
+def script_from_subs(video, subs):
+    """English subtitle (text + neram sari) + video -> ORE Gemini call-la speaker / emotion / Tamil."""
+    proxy = make_proxy(video)
+    total = duration(proxy)
+    step = CHUNK_MIN * 60
+    chars, lines = {}, []
+    n = max(1, int(np.ceil(total / step)))
+    for i in range(n):
+        off = i * step
+        check_cancel()
+        items = [dict(it, start=it["start"] - off, end=it["end"] - off) for it in subs if off <= it["start"] < off + step]
+        if not items:
+            continue
+        _P(f"📝 Subtitle-ல இருந்து script (பகுதி {i + 1}/{n})", 30 + 20 * i / n)
+        clip = os.path.join(WORK, f"chunk_{i}.mp4")
+        cut_clip(proxy, off, step, clip)
+        got = {}
+        for attempt in range(3):
+            check_cancel()
+            try:
+                got = run_sub_clip(clip, off, chars, items)
+                missing = [k for k in range(len(items)) if not str(got.get(k, {}).get("tamil", "")).strip()]
+                if not missing:
+                    break
+                print(f"  chunk {i + 1}: {len(missing)} varigal Tamil illa (try {attempt + 1}/3)")
+            except Exception as e:  # noqa
+                print(f"  chunk {i + 1} fail (try {attempt + 1}/3): {str(e)[:150]}")
+                time.sleep(5)
+        for k, it in enumerate(items):
+            g = got.get(k) or {}
+            tamil = str(g.get("tamil", "")).strip()
+            lines.append({"start": round(it["start"] + off, 2), "end": round(it["end"] + off, 2),
+                          "speaker": str(g.get("speaker", "C1")), "original": "", "english": it["text"],
+                          "tamil": tamil, "to": g.get("to", ""), "scene": g.get("scene", ""),
+                          "emotion": g.get("emotion", "neutral") or "neutral"})
+    lines.sort(key=lambda x: x["start"])
+    lines = fill_tamil_placeholders(lines)
+    voc = os.path.join(WORK, "vocals.wav")
+    if os.path.exists(voc):
+        try:
+            n_moved = snap_lines(lines, speech_segments(speech_mask(voc)))
+            print(f"  {n_moved} varigal asal kural neram-ku nagarthappattana")
+        except Exception as e:  # noqa
+            print("  snap fail:", str(e)[:150])
+    for sp in {l["speaker"] for l in lines}:
+        chars.setdefault(sp, {"id": sp, "gender": "male", "age": "adult", "pitch": "mid", "tone": "neutral"})
+    for ln in lines:
+        ln["tamil"] = colloquial(ln["tamil"])
+    still = [ln for ln in lines if FORMAL_RE.search(ln["tamil"])]
+    if still:
+        print(f"  {len(still)} varigal innum formal -> strict polish")
+        polish(still, chars, strict=True)
+        for ln in still:
+            ln["tamil"] = colloquial(ln["tamil"])
+    out = {"characters": chars, "lines": lines, "tamil_done": True, "sub_source": True}
+    json.dump(out, open(os.path.join(WORK, "script.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    print(f"  {len(lines)} varigal (English subtitle-la irundhu), {len(chars)} characters")
+    return out
+
+
 def step_script(video):
     SONGS[:] = []                                       # munnaadi job-oda paattu idangal maraiyatum
     script_path = os.path.join(WORK, "script.json")
@@ -1270,6 +1507,17 @@ def step_script(video):
             json.dump(cached, open(script_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         return cached
 
+    if SUB_FIRST:
+        subs_ = find_input_subs(video)
+        if subs_:
+            print(f"[2] English subtitle kidaichuthu ({len(subs_)} varigal) -> adhai script-aa edukkurom (transcribe thevai illa)")
+            REPORT["sub_source"] = len(subs_)
+            try:
+                return script_from_subs(video, subs_)
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                print("  subtitle-first fail -> Gemini transcribe mode:", str(e)[:150])
     print("[2] Gemini-ku video anuppi script eluthurom...")
     proxy = make_proxy(video)
     total = duration(proxy)
@@ -3044,7 +3292,7 @@ def mix_language(total, bgm, lines, audios, lang):
     return out
 
 
-SUBTITLES = os.environ.get("SUBTITLES", "1") != "0"                 # dub pesura text-a soft subtitle track-aa serkkum
+SUBTITLES = os.environ.get("SUBTITLES", "0") != "0"                 # dub pesura text-a soft subtitle track-aa serkkum
 SUBS = {}
 
 
@@ -3106,6 +3354,16 @@ def mux_all(video, mixes, fmt):
     for j, (_, sp) in enumerate(sub_list):                      # subtitle track-gal (ovvoru mozhikkum onnu)
         inputs += f'-i "{sp}" '
         maps += f"-map {n + 1 + j}:0 "
+    orig_subs = []
+    if KEEP_ORIG_SUBS:                                          # asal (English) subtitle track-a appadiyae vechukkum
+        try:
+            pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "stream=index,codec_name",
+                                 "-of", "json", video], capture_output=True, text=True)
+            orig_subs = [x["index"] for x in json.loads(pr.stdout or "{}").get("streams", []) if x.get("codec_name") in _TEXT_SUB]
+        except Exception:  # noqa
+            orig_subs = []
+    for si in orig_subs:
+        maps += f"-map 0:{si} "
     orig_t = is_mkv and ORIG_TRACK
     if orig_t:
         maps += "-map 0:a:0? "                      # asal audio kadaisi track-aa (ORIG_TRACK=1 mattum)
@@ -3118,11 +3376,12 @@ def mux_all(video, mixes, fmt):
     disp = "-disposition:a:0 default " + "".join(
         f"-disposition:a:{k} 0 " for k in range(1, n + (1 if orig_t else 0)))
     sub_codec = ""
-    if sub_list:
-        sub_codec = f"-c:s {'srt' if is_mkv else 'mov_text'} "
+    if sub_list or orig_subs:
+        sub_codec = f"-c:s {'srt' if is_mkv else 'mov_text'} " if sub_list else f"-c:s {'copy' if is_mkv else 'mov_text'} "
         for j, (l_, _) in enumerate(sub_list):
-            meta += f'-metadata:s:s:{j} language={LANGS[l_]["tag"]} -metadata:s:s:{j} title="{LANGS[l_]["name"]}" '
-        disp += "".join(f"-disposition:s:{j} 0 " for j in range(len(sub_list)))
+            jj = len(orig_subs) + j
+            meta += f'-metadata:s:s:{jj} language={LANGS[l_]["tag"]} -metadata:s:s:{jj} title="{LANGS[l_]["name"]}" '
+        disp += "".join(f"-disposition:s:{j} 0 " for j in range(len(orig_subs), len(orig_subs) + len(sub_list)))
     tail = "" if is_mkv else "-movflags +faststart "
     out = f'"{OUTPUT_VIDEO}"'
     r = sh(f"ffmpeg -y {inputs}{maps}-c copy {sub_codec}{meta}{disp}{tail}{out}", check=False)
@@ -3224,6 +3483,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
             rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
+        if REPORT.get("sub_source"):
+            rep_.append(f"English subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள்)")
         if STATS.get("sims"):
             rep_.append("குரல் ஒற்றுமை: " + ", ".join(f"{c} {float(np.mean(v)):.2f}" for c, v in STATS["sims"].items()))
         if REPORT.get("verify"):
