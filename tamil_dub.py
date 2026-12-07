@@ -2667,7 +2667,7 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
 
 
 # ------------------- kNN-VC: asal nadigar kural-ukku mari (free, MIT) -------------------
-KNN_VC = os.environ.get("KNN_VC", "1") != "0"                       # OmniVoice kural-ai asal nadigar kural-ukku maatrum (torch.hub: bshall/knn-vc)
+KNN_VC = os.environ.get("KNN_VC", "0") != "0"                       # OmniVoice kural-ai asal nadigar kural-ukku maatrum (torch.hub: bshall/knn-vc)
 KNN_MIN_SEC = float(os.environ.get("KNN_MIN_SEC", "8"))           # character-oda suththamaana asal pechu idhukkum kammi na kNN-VC use pannaadhu
 KNN_MAX_SEC = float(os.environ.get("KNN_MAX_SEC", "150"))
 KNN_MIN_LINE = float(os.environ.get("KNN_MIN_LINE", "0.5"))        # kuttu varigalum matching set-ku (kuttu video-la clean pechu kammi)          # matching set max neram
@@ -2989,10 +2989,10 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
 
 
 # ------------------- Asal kural-ku othukkura: reference thervu + kural check (VOICE_MATCH) -------------------
-OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "1") != "0"        # 1 -> kobam/sogam/kathal variga-ku andha uNarchiyil pesina (aana ADHE kural) clip
+OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "0") != "0"        # 1 -> kobam/sogam/kathal variga-ku andha uNarchiyil pesina (aana ADHE kural) clip
 STYLE_REF_MIN_SIM = float(os.environ.get("STYLE_REF_MIN_SIM", "0.55"))
 REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
-VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
+VOICE_MATCH    = os.environ.get("VOICE_MATCH", "0") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
 VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.50"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
 VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "6"))
@@ -3000,7 +3000,7 @@ VOICE_BEST_OF  = int(os.environ.get("VOICE_BEST_OF", "3"))           # ovvoru va
 VOICE_GOOD_SIM = float(os.environ.get("VOICE_GOOD_SIM", "0.68"))     # idhukku mela sim irundhaa udane edukkum
 REF_LONG_SEC   = float(os.environ.get("REF_LONG_SEC", "6.0"))        # reference kuraindhapatcham idhu varai (neelamaana clean reference = nalla clone)
 _LAST = {"sim": None}             # oru varikku max seed try
-VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "1") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
+VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "0") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
 REF_TARGET_SEC = float(os.environ.get("REF_TARGET_SEC", "5.0"))      # reference clip kuraindhapatcham evvalavu neram irukkanum (kuttu varigalai serththu)
 _SPK = {"clf": None, "tried": False, "dev": "cpu"}
 
