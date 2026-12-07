@@ -153,7 +153,43 @@ def ensure_deps():
     import numpy  # noqa
 
 
+def _ver_tuple(v):
+    out = []
+    for part in str(v).split("."):
+        m = re.match(r"\d+", part)
+        if not m:
+            break
+        out.append(int(m.group()))
+    return tuple(out)
+
+
+def ensure_omni_deps():
+    """OmniVoice-ku transformers>=5.4.0 (HiggsAudioV2TokenizerModel) + soxr vendum. Illaina 'Could not import module HiggsAudioV2TokenizerModel'
+    nu load fail aagi Gemini/edge pothu kural-ku poidum (asal kural match aagaadhu)."""
+    if os.environ.get("OMNIVOICE", "1") == "0":
+        return
+    try:
+        from importlib.metadata import version
+        tv = _ver_tuple(version("transformers"))
+    except Exception:  # noqa
+        tv = (0,)
+    upgraded = False
+    if tv < (5, 4, 0):
+        print(f"  transformers {'.'.join(map(str, tv))} romba pazhaya -> OmniVoice-ku 5.4.0+ upgrade pannuren...")
+        sh(f'{sys.executable} -m pip install -q -U "transformers>=5.4.0"', check=False)
+        upgraded = True
+    try:
+        import soxr  # noqa
+    except ImportError:
+        sh(f"{sys.executable} -m pip install -q soxr", check=False)
+    if upgraded and "transformers" in sys.modules and not os.environ.get("_ND_REEXEC"):
+        print("  transformers upgrade aachu -> process-a marubadi thodangurom (oru thadavai mattum)...")
+        os.environ["_ND_REEXEC"] = "1"
+        os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
 ensure_deps()
+ensure_omni_deps()
 import numpy as np
 from google import genai
 from google.genai import types
@@ -2239,7 +2275,11 @@ def omni_load():
         print("  OmniVoice ready")
     except Exception as e:  # noqa
         print("  OmniVoice load fail:", str(e)[:200])
-        REPORT["omni_status"] = "load fail: " + str(e)[:80]
+        _m = str(e)
+        if "Higgs" in _m or "soxr" in _m:
+            REPORT["omni_status"] = "transformers>=5.4.0 + soxr vendum (pip install -U 'transformers>=5.4.0' soxr, appuram bot-a restart)"
+        else:
+            REPORT["omni_status"] = "load fail: " + _m[:80]
         OMNI["model"] = None
     return OMNI["model"]
 
