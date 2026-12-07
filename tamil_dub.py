@@ -2510,6 +2510,7 @@ def omni_load():
             print("  GPU illa -> OmniVoice skip")
             REPORT["omni_status"] = "GPU illa"
             return None
+        _patch_torchaudio_load()
         try:
             import omnivoice  # noqa
         except ImportError:
@@ -2852,6 +2853,39 @@ def omni_ensure_ref(cid):
     return got
 
 
+def _patch_torchaudio_load():
+    """torchaudio.load 'Could not load libtorchcodec' (ffmpeg/torchcodec illa) nu fail aanaa soundfile / ffmpeg-la padikkum.
+    OmniVoice reference wav-a torchaudio.load-la thaan padikkum -> adhu fail aanaa ellaa line-um generic kural-ku poidum."""
+    try:
+        import torch
+        import torchaudio
+        if getattr(torchaudio, "_nd_patched", False):
+            return
+        orig = torchaudio.load
+
+        def load(uri, *a, **k):
+            try:
+                return orig(uri, *a, **k)
+            except Exception as e:  # noqa
+                if not isinstance(uri, (str, os.PathLike)):
+                    raise
+                try:
+                    import soundfile as sf
+                    data, sr = sf.read(str(uri), dtype="float32", always_2d=True)
+                    return torch.from_numpy(np.ascontiguousarray(data.T)), int(sr)
+                except Exception:  # noqa
+                    r = subprocess.run(["ffmpeg", "-v", "error", "-i", str(uri), "-f", "f32le", "-ac", "1", "-ar", str(SR), "-"],
+                                       capture_output=True)
+                    if r.returncode != 0 or not r.stdout:
+                        raise e
+                    return torch.from_numpy(np.frombuffer(r.stdout, dtype=np.float32).copy()).unsqueeze(0), SR
+        torchaudio.load = load
+        torchaudio._nd_patched = True
+        print("  torchaudio.load patch (soundfile/ffmpeg fallback) ON")
+    except Exception as e:  # noqa
+        print("  torchaudio patch skip:", str(e)[:100])
+
+
 def _omni_to_np(out, m):
     """OmniVoice output (list / tensor / cuda tensor / vera sample-rate) -> SR float32 numpy."""
     x = out[0] if isinstance(out, (list, tuple)) else out
@@ -2906,6 +2940,10 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
         if not k_min.get("ref_text"):
             order.append(("own-asr", dict(k_min), True))
         order.append(("bare", {}, False))
+    if not bare:
+        k_w = {k: v for k, v in kw.items() if k not in ("language", "duration", "speed")}
+        order.append(("wave", dict(k_w, ref_audio="__wave__"), False))
+    _patch_torchaudio_load()
     pref = OMNI.get("variant")
     if pref:
         order.sort(key=lambda t: 0 if t[0] == pref else 1)
@@ -2918,7 +2956,11 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
                 continue
             e["ref_text"] = rt
         try:
-            out = m.generate(text=text, ref_audio=ref[0], **e)
+            ra = e.pop("ref_audio", ref[0])
+            if ra == "__wave__":                       # file decode illaama, tensor-aave kuduppom
+                import torch
+                ra = (torch.from_numpy(read_wav(ref[0]).astype(np.float32)).unsqueeze(0), SR)
+            out = m.generate(text=text, ref_audio=ra, **e)
             a = _omni_to_np(out, m)
             if OMNI.get("variant") != name and not bare:
                 OMNI["variant"] = name
