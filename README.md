@@ -140,3 +140,10 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 | `PAUSE_MAX` | `0.35` | Silence inside a line longer than this (sec) is cut down to it |
 | `TTS_TEXT_CLEAN` | `0` | `1` removes `...`, ` - `, quotes and commas after tiny words before TTS |
 | `ASR_MODEL_TA` | empty | e.g. `vasista22/whisper-tamil-medium` to verify Tamil lines with a Tamil-specific Whisper |
+
+## Speaker / voice safety (new)
+
+- Lines that come from a subtitle are never dropped by the speaker check (before, a line could be removed when the vocal separator found no voice there). Set `SPK_VERIFY_SUB=1` to also let embeddings re-assign speakers for subtitle scripts (default off, unreliable on short clips).
+- `gender check`: if a line's original pitch clearly belongs to the opposite gender of its assigned character, it is re-assigned to a character of the right gender.
+- Reference clips are checked against the character's gender; a mismatching clip is replaced by a better clip of the same character, or by a generic voice of the correct gender.
+- The Telegram report now shows which voice engine produced the lines (OmniVoice / Gemini / edge) and warns when OmniVoice did not run.
