@@ -156,3 +156,11 @@ OmniVoice needs `transformers>=5.4.0` and `soxr`. The bot now checks this at sta
 pip install -U "transformers>=5.4.0" soxr accelerate
 ```
 then restart the bot. `requirements.txt` is updated accordingly. When OmniVoice still fails, the Telegram report names the reason.
+
+## 🛠️ Fix 9: OmniVoice load aagaama pothu kural + naduvula stuck
+- **Kaaranam**: OmniVoice load aagala -> ellaa varigalum Gemini/edge pothu kural-la poachu (asal kural match aagala), Gemini TTS 429 wait-um serndhu 'stuck' pola irundhuchu.
+- **Self-heal**: bot start aagumbodhu puthu python process-la `transformers (HiggsAudioV2TokenizerModel) + soxr + omnivoice` import test pannum. Fail aanaa **unmaiyaana error-a** padichu thaguntha package-a (missing module / transformers / huggingface_hub) install pannitu marubadi test pannum. Log-la "OmniVoice import fail (try N): ..." kaattum.
+- **Fail-fast**: video modhale OmniVoice load check; load aagalana BGM / script ellaam seyyaama udane "❌ பிழை: OmniVoice load aagala -> <unmaiyaana kaaranam>" nu sollum. Pothu kural-la appadiyae mudikkanum-na `ALLOW_GENERIC_VOICE=1`.
+- **Hang fix**: Gemini calls-ku timeout (`GEMINI_TIMEOUT_SEC`, default 240), file-processing wait 15 min cap, edge-tts 60s timeout, Gemini TTS retry kuraichchaachu (429-la neenda kaaththirukkaadhu).
+- ASR (Whisper) pipeline: transformers 5-ku `dtype=` use pannum.
+- **Muhkiyam**: update pannina piragu Kaggle notebook-ai **restart** pannitu bot-a odunga; pazhaya `jobs/*/work/tts` folder-a delete pannunga.
