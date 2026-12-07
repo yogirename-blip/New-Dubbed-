@@ -147,3 +147,12 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - `gender check`: if a line's original pitch clearly belongs to the opposite gender of its assigned character, it is re-assigned to a character of the right gender.
 - Reference clips are checked against the character's gender; a mismatching clip is replaced by a better clip of the same character, or by a generic voice of the correct gender.
 - The Telegram report now shows which voice engine produced the lines (OmniVoice / Gemini / edge) and warns when OmniVoice did not run.
+
+## OmniVoice not loading? (`HiggsAudioV2TokenizerModel` import error)
+
+OmniVoice needs `transformers>=5.4.0` and `soxr`. The bot now checks this at start-up and upgrades automatically (it restarts itself once if transformers was already imported). If you set up manually:
+
+```
+pip install -U "transformers>=5.4.0" soxr accelerate
+```
+then restart the bot. `requirements.txt` is updated accordingly. When OmniVoice still fails, the Telegram report names the reason.
