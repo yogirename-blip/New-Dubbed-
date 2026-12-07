@@ -27,6 +27,7 @@ from telethon import TelegramClient, events, Button
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tamil_dub  # noqa  (Gemini key-a ULLE edukkum)
+import story_bot  # noqa  (/story - கதை குரல் mode)
 
 API_ID = int(os.environ["TELEGRAM_API_ID"])
 API_HASH = os.environ["TELEGRAM_API_HASH"]
@@ -214,7 +215,8 @@ async def start(event):
     await event.reply("வணக்கம்! 🎬 ஒரு வீடியோ அனுப்புங்க.\n"
                       "அப்புறம் வர்ற பட்டன்களில் மொழி (தமிழ் / తెలుగు / മലയാളം / ಕನ್ನಡ / हिन्दी) தேர்ந்தெடுத்து 🚀 தொடங்கு அழுத்துங்க.\n"
                       "ஒண்ணுக்கு மேல தேர்ந்தா எல்லாம் ஒரே வீடியோவுல (பல audio track) வரும்.\n\n"
-                      "ஒரு நேரத்தில் ஒரு வீடியோ மட்டும். நீளமான வீடியோவுக்கு நேரம் ஆகும்.")
+                      "ஒரு நேரத்தில் ஒரு வீடியோ மட்டும். நீளமான வீடியோவுக்கு நேரம் ஆகும்.\n\n"
+                      "📖 கதை குரல் (பாட்டி/பேத்தி மாதிரி script-ல இருந்து குரல்) வேணும்னா /story அனுப்புங்க.")
 
 
 @client.on(events.NewMessage(pattern="/id"))
@@ -274,6 +276,8 @@ def _is_script_text(e):
 
 @client.on(events.NewMessage(func=_is_script_text))
 async def on_script_text(event):
+    if story_bot.is_story(event):                 # கதை mode-ல் இருக்கும்போது story_bot பார்த்துக்கும்
+        return
     if ALLOWED and event.sender_id not in ALLOWED:
         return
     first = event.sender_id not in SCRIPT_TEXT
@@ -597,6 +601,8 @@ async def on_char_btn(event):
 
 @client.on(events.NewMessage(func=lambda e: e.file is not None))
 async def on_file(event):
+    if story_bot.is_story(event):                 # கதை mode-ல் file-களை story_bot எடுக்கும் (/story off -> டப்பிங்)
+        return
     if ALLOWED and event.sender_id not in ALLOWED:
         await event.reply("மன்னிக்கவும், இந்த bot உங்களுக்கு அனுமதி இல்லை.")
         return
@@ -902,6 +908,10 @@ async def heartbeat():
             await notify_all("⏰ இன்னும் ~30 நிமிடத்தில் Kaggle session முடியப்போகுது. "
                              "பெரிய வீடியோ இப்போ அனுப்ப வேண்டாம்; முடிஞ்சதும் மறுபடி ON பண்ணுங்க.")
         await asyncio.sleep(20)
+
+
+story_bot.setup(client, BASE, ALLOWED, tamil_dub,
+                busy=lambda: ACTIVE["job"] is not None or not queue.empty())
 
 
 async def main():

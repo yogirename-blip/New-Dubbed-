@@ -18,6 +18,10 @@ story.txt format
   [SFX anklet 0.0 0.8]        # sfx-dir/anklet.(wav|mp3)  , இப்போதைய நேரத்திலிருந்து offset(வினாடி), gain
   PAATI | scared | திடீர்னு... கொலுசு சத்தம் கேட்டுச்சு.
   emotion: neutral excited scared whisper spooky sad angry happy (எழுதாட்டி neutral)
+
+எளிய format-உம் ஓகே (character / emotion கூட தானா):   PAATI: நடுராத்திரி ஆச்சு   |   PAATI (scared): ...
+--natural : Gemini வசனத்தை "படிக்கிற" நடையிலிருந்து பேச்சு நடைக்கு மாத்தும் (சுருக்கமான வரி, டா/ல/தான், ...),
+            emotion + இடைவெளி தானா போடும். (GEMINI_API_KEY வேணும்)
 """
 import argparse
 import asyncio
@@ -43,6 +47,10 @@ EMO = {
     "sad":     (-12, -15, -10, 0.88, 0.90),
     "angry":   (10, 5, 15, 1.08, 1.10),
 }
+
+
+def die(msg):
+    raise ValueError(msg)
 
 
 def sh(cmd):
@@ -72,10 +80,45 @@ def trim_silence(x, thr=0.006, pad=0.05):
 
 
 # ----------------------------- script parsing -----------------------------
-def parse_script(path):
+_ELDER_F = ("paati", "patti", "பாட்டி", "ammachi", "aaya")
+_ELDER_M = ("thatha", "tata", "தாத்தா", "ajja")
+_KID = ("meena", "மீனா", "kid", "kutty", "குட்டி", "paapa", "பாப்பா", "pasanga", "பேரன்", "பேத்தி")
+_MALE = ("appa", "அப்பா", "anna", "அண்ணா", "muthu", "முத்து", "man", "boy", "he")
+
+
+ALIAS = {"பாட்டி": "PAATI", "PATTI": "PAATI", "மீனா": "MEENA", "தாத்தா": "THATHA", "TATA": "THATHA",
+         "அம்மா": "AMMA", "அப்பா": "APPA", "முத்து": "MUTHU"}
+
+
+def norm_name(n):
+    n = n.strip().upper()
+    return ALIAS.get(n, n)
+
+
+def auto_char(name, n_existing, refs_dir=None):
+    """@char இல்லாத character-க்கு பேர் வச்சு ஒரு நியாயமான default குரல்."""
+    low = name.lower()
+    ch = dict(ref=None, ref_text=None, edge="ta-IN-PallaviNeural", pitch=0, rate=0)
+    if any(k in low for k in _ELDER_F):
+        ch.update(pitch=-25, rate=-6)
+    elif any(k in low for k in _ELDER_M):
+        ch.update(edge="ta-IN-ValluvarNeural", pitch=-20, rate=-8)
+    elif any(k in low for k in _KID):
+        ch.update(pitch=20, rate=4)
+    elif any(k in low for k in _MALE) or n_existing % 2 == 1:
+        ch.update(edge="ta-IN-ValluvarNeural")
+    if refs_dir and os.path.isdir(refs_dir):
+        for f in os.listdir(refs_dir):
+            if os.path.splitext(f)[0].upper() == name.upper():
+                ch["ref"] = os.path.join(refs_dir, f)
+    return ch
+
+
+def parse_script(path, refs_dir=None):
     chars, items = {}, []
     base = os.path.dirname(os.path.abspath(path))
-    for n, raw in enumerate(open(path, encoding="utf-8"), 1):
+    raw_text = open(path, encoding="utf-8-sig").read()
+    for n, raw in enumerate(raw_text.splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
@@ -86,7 +129,7 @@ def parse_script(path):
             ref = kv.get("ref")
             if ref and not os.path.isabs(ref):
                 ref = os.path.join(base, ref)
-            chars[parts[1].upper()] = dict(
+            chars[norm_name(parts[1])] = dict(
                 ref=ref, ref_text=kv.get("ref_text"),
                 edge=kv.get("edge", "ta-IN-PallaviNeural"),
                 pitch=int(kv.get("pitch", 0)), rate=int(kv.get("rate", 0)))
@@ -101,27 +144,162 @@ def parse_script(path):
                                   off=float(a[1]) if len(a) > 1 else 0.0,
                                   gain=float(a[2]) if len(a) > 2 else 0.8))
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) == 2:
-            spk, emo, text = parts[0], "neutral", parts[1]
-        elif len(parts) == 3:
-            spk, emo, text = parts
+        spk = emo = None
+        if "|" in line:
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) == 2:
+                spk, emo, text = parts[0], "neutral", parts[1]
+            else:
+                spk, emo, text = parts[0], parts[1], "|".join(parts[2:]).strip()
         else:
-            sys.exit(f"script வரி {n} புரியல: {line}")
-        spk, emo = spk.upper(), emo.lower()
+            mm = re.match(r"^([^\s:(：]{1,30})\s*(?:\(\s*([A-Za-z]+)\s*\))?\s*[:：]\s*(.+)$", line)
+            if not mm:
+                die(f"script வரி {n} புரியல: {line}\n(format:  PAATI: வசனம்   அல்லது   PAATI | scared | வசனம்)")
+            spk, emo, text = mm.group(1), (mm.group(2) or "neutral"), mm.group(3).strip()
+        spk, emo = norm_name(spk), (emo or "neutral").lower()
         if spk not in chars:
-            sys.exit(f"வரி {n}: '{spk}' என்ற character @char-ல் இல்ல")
+            chars[spk] = auto_char(spk, len(chars), refs_dir)
         if emo not in EMO:
-            sys.exit(f"வரி {n}: emotion '{emo}' இல்ல. இருப்பவை: {', '.join(EMO)}")
+            print(f"⚠️ வரி {n}: emotion '{emo}' தெரியாது -> neutral")
+            emo = "neutral"
         items.append(dict(kind="line", spk=spk, emo=emo, text=text))
+    for name, ch in chars.items():                        # @char-ல் ref குடுக்காட்டி refs_dir-ல் தேடு
+        if not ch.get("ref") and refs_dir and os.path.isdir(refs_dir):
+            ch["ref"] = auto_char(name, 0, refs_dir)["ref"]
     return chars, items
+
+
+# ----------------------------- natural (பேச்சு நடை) -----------------------------
+NATURAL_PROMPT = """You are a Tamil story-narration script doctor. Below is a script for a spoken audio story
+(characters talking, e.g. a grandmother telling a ghost story to her granddaughter).
+Rewrite EVERY line so it sounds like a real person TALKING (village/colloquial Tamil, சென்னை/கிராம பேச்சு நடை),
+NOT like someone reading a book.
+
+Rules:
+- Keep the meaning, speaker and order. Do not add new plot.
+- Spoken Tamil: use "பண்ணுறான்/வந்தான்டா/இருக்கு/போவாங்க", drop formal endings (-கிறார்கள், -ஆகும்), use particles
+  (டா, டி, ல, தான், ஏ, அப்பறம், சரி) only where natural for that character. Grandma: warm, slow, storyteller. Kid: short, curious.
+- Short breath-groups: max ~10 words per sentence. Use "..." for suspense/hesitation, "!" and "?" naturally.
+  Commas only where a person would pause. No quotes, no brackets, no stage directions inside "text".
+- Add an "emotion" for each line, one of: neutral, happy, excited, scared, whisper, spooky, sad, angry.
+- Optionally "pause_after" seconds (0-1.5) when a dramatic pause fits (after a scary reveal etc.). Usually 0.
+- Output ONLY a JSON array: [{"speaker":"NAME","emotion":"scared","text":"...","pause_after":0.4}, ...]
+- Use the same speaker names as the input (UPPERCASE).
+
+SCRIPT:
+"""
+
+
+def _json_array(txt):
+    txt = re.sub(r"^```(?:json)?|```$", "", txt.strip(), flags=re.M).strip()
+    i, j = txt.find("["), txt.rfind("]")
+    return json.loads(txt[i:j + 1])
+
+
+def naturalize(items, llm, chunk=25):
+    """items (parse_script) -> பேச்சு நடை items. llm(prompt)->text. fail ஆனா அசல் வரிகளே."""
+    out, buf = [], []
+
+    def flush():
+        if not buf:
+            return
+        payload = "\n".join(f"{x['spk']} ({x['emo']}): {x['text']}" for x in buf)
+        try:
+            arr = _json_array(llm(NATURAL_PROMPT + payload))
+            got = []
+            for r in arr:
+                spk = norm_name(str(r["speaker"]))
+                emo = str(r.get("emotion", "neutral")).lower()
+                txt = str(r["text"]).strip()
+                if not txt:
+                    continue
+                got.append(dict(kind="line", spk=spk, emo=emo if emo in EMO else "neutral", text=txt))
+                pa = float(r.get("pause_after", 0) or 0)
+                if pa > 0.05:
+                    got.append(dict(kind="pause", sec=min(pa, 1.5)))
+            known = {x["spk"] for x in buf}
+            if not got or any(g["spk"] not in known for g in got if g["kind"] == "line"):
+                raise ValueError("speaker பொருந்தல")
+            out.extend(got)
+        except Exception as e:  # noqa
+            print(f"⚠️ natural pass fail ({str(e)[:100]}) -> அசல் வரிகள்")
+            out.extend(buf)
+        buf.clear()
+
+    for it in items:
+        if it["kind"] == "line":
+            buf.append(it)
+            if len(buf) >= chunk:
+                flush()
+        else:
+            flush()
+            out.append(it)
+    flush()
+    return out
+
+
+def gemini_llm():
+    """CLI-க்கு: GEMINI_API_KEY வச்சு தனியா call (bot-ல tamil_dub.gen பயன்படும்)."""
+    from google import genai
+    key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY_1")
+    if not key:
+        die("--natural-க்கு GEMINI_API_KEY வேணும்")
+    cl = genai.Client(api_key=key)
+    model = os.environ.get("GEMINI_TEXT_MODEL", "gemini-2.5-flash")
+    return lambda p: cl.models.generate_content(model=model, contents=p).text
+
+
+# ----------------------------- line -> chunks (படிக்கிற மாதிரி வராம) -----------------------------
+def split_chunks(text, max_chars=70):
+    """வரியை மூச்சு விடும் இடங்களில் துண்டு போடு: [(chunk, pause_after_sec)]."""
+    parts = re.findall(r".+?(?:\.{2,}|…|[.!?]+|$)", text.strip(), flags=re.S)
+    parts = [p.strip() for p in parts if p.strip()]
+    chunks = []
+    for p in parts:
+        if len(p) > max_chars:                         # நீளமான வாக்கியம் -> கமா இடத்தில்
+            sub = [x.strip() for x in re.split(r"(?<=,)\s+", p) if x.strip()]
+            cur = ""
+            for x in sub:
+                if cur and len(cur) + len(x) > max_chars:
+                    chunks.append(cur)
+                    cur = x
+                else:
+                    cur = (cur + " " + x).strip()
+            if cur:
+                chunks.append(cur)
+        else:
+            chunks.append(p)
+    merged = []                                        # ரொம்ப குட்டி துண்டு தனியா பேசாம முந்தையதோட சேர்
+    for c in chunks:
+        if merged and len(c) < 12:
+            merged[-1] = merged[-1] + " " + c
+        else:
+            merged.append(c)
+    res = []
+    for c in merged:
+        if re.search(r"(\.{2,}|…)$", c):
+            pa = 0.45                                  # suspense
+        elif c.endswith(("?", "!")):
+            pa = 0.25
+        elif c.endswith("."):
+            pa = 0.32
+        else:
+            pa = 0.15
+        res.append((c, pa))
+    if res:
+        res[-1] = (res[-1][0], 0.0)                    # வரி கடைசி இடைவெளி --gap தான் பார்க்கும்
+    return res
 
 
 # ----------------------------- engines -----------------------------
 class Engines:
-    def __init__(self, chars, force=None):
+    def __init__(self, chars, force=None, omni_model=None):
         self.chars, self.force, self.omni, self.omni_err = chars, force, None, None
         self.used = {}
+        if omni_model is not None:                       # bot ஏற்கனவே load பண்ணின model-ஐ மறுபடி load பண்ணாம பயன்படுத்து
+            import torch
+            self.omni, self._torch = omni_model, torch
+            return
         need_omni = force in (None, "omni") and any(c["ref"] for c in chars.values())
         if need_omni:
             self._load_omni()
@@ -179,7 +357,7 @@ class Engines:
                 if self.force == "dummy":
                     eng, a = "dummy", self._dummy(text, ch, emo)
                 elif self.omni is not None and ch["ref"] and self.force in (None, "omni"):
-                    eng, a = "OmniVoice", self._omni(text, ch, emo, 1000 + idx * 7 + attempt * 31 + sum(map(ord, cid)))
+                    eng, a = "OmniVoice", self._omni(text, ch, emo, (sum(map(ord, cid)) * 7919 + attempt * 104729) % 2**31)
                 else:
                     eng, a = "edge-tts", self._edge(text, ch, emo)
                 a = trim_silence(a)
@@ -210,77 +388,111 @@ def envelope(mask, win=0.15):
     return np.clip(np.convolve(mask.astype(np.float32), ker, mode="same"), 0, 1)
 
 
-def make(args):
-    chars, items = parse_script(args.script)
-    eng = Engines(chars, force=args.engine)
-    gap = args.gap
+def run(script, out, bgm=None, bgm_gain=0.35, duck=0.6, sfx_dir="sfx", video=None, gap=0.35, tail=1.0,
+        engine=None, natural=False, llm=None, refs_dir=None, omni_model=None, progress=None):
+    """script வாசிச்சு குரல் + mix உருவாக்கு. வெளியீடு: {'wav','mp3','srt','json','mp4'?,'used','seconds','script_used'}"""
+    P = progress or (lambda pct, msg: None)
+    chars, items = parse_script(script, refs_dir)
+    if natural:
+        P(3, "✍️ வசனத்தை பேச்சு நடைக்கு மாத்துறேன்...")
+        items = naturalize(items, llm or gemini_llm())
+        with open(out + "_script_used.txt", "w", encoding="utf-8") as f:     # என்ன மாத்தினோம்னு பார்க்க
+            for n, c in chars.items():
+                f.write(f"@char {n} edge={c['edge']} pitch={c['pitch']} rate={c['rate']}\n")
+            for it in items:
+                if it["kind"] == "line":
+                    f.write(f"{it['spk']} | {it['emo']} | {it['text']}\n")
+                elif it["kind"] == "pause":
+                    f.write(f"[PAUSE {it['sec']}]\n")
+                else:
+                    f.write(f"[SFX {it['name']} {it['off']} {it['gain']}]\n")
+    P(8, "🧠 குரல் engine தயார் பண்றேன்...")
+    eng = Engines(chars, force=engine, omni_model=omni_model)
     voice_parts, sfx_events, timeline = [], [], []
+    rng = np.random.RandomState(7)
     t, n = 0.0, 0
+    total_lines = max(1, sum(1 for i in items if i["kind"] == "line"))
     for it in items:
         if it["kind"] == "pause":
             t += it["sec"]
         elif it["kind"] == "sfx":
-            p = find_sfx(args.sfx_dir, it["name"])
+            p = find_sfx(sfx_dir, it["name"])
             if p is None:
-                print(f"⚠️ SFX '{it['name']}' கிடைக்கல ({args.sfx_dir}) - தவிர்க்கிறேன்")
+                print(f"⚠️ SFX '{it['name']}' கிடைக்கல ({sfx_dir}) - தவிர்க்கிறேன்")
             else:
                 sfx_events.append((max(0.0, t + it["off"]), p, it["gain"]))
         else:
             n += 1
+            P(10 + 80 * n / total_lines, f"🎙️ வரி {n}/{total_lines} - {it['spk']} ({it['emo']})")
             print(f"[{n}] {it['spk']} ({it['emo']}): {it['text'][:50]}")
-            a = eng.speak(it["text"], it["spk"], it["emo"], n)
-            voice_parts.append((t, a))
+            start = t
+            chunks = split_chunks(it["text"])
+            for ci, (ctext, cpause) in enumerate(chunks):
+                a = eng.speak(ctext, it["spk"], it["emo"], n * 100 + ci)
+                voice_parts.append((t, a))
+                t += len(a) / SR + cpause * float(rng.uniform(0.8, 1.25))
             timeline.append(dict(n=n, speaker=it["spk"], emotion=it["emo"], text=it["text"],
-                                 start=round(t, 2), end=round(t + len(a) / SR, 2)))
-            t += len(a) / SR + gap
-    total = max([t] + [s + 0.1 for s, _, _ in sfx_events]) + args.tail
+                                 start=round(start, 2), end=round(t, 2)))
+            t += gap
+    P(92, "🎚️ mix பண்றேன்...")
+    total = max([t] + [s + 0.1 for s, _, _ in sfx_events]) + tail
     N = int(total * SR)
     voice = np.zeros(N, np.float32)
-    for s, a in voice_parts:
-        i = int(s * SR)
-        voice[i:i + len(a)] += a[:N - i]
+    for s_, a in voice_parts:
+        i = int(s_ * SR)
+        voice[i:i + len(a)] += a[:max(0, N - i)]
     mix = voice.copy()
     mask = (np.abs(voice) > 0.01).astype(np.float32)
-    duck = 1.0 - args.duck * envelope(mask)
-    if args.bgm:
-        b = load_audio(args.bgm)
+    dk = 1.0 - duck * envelope(mask)
+    if bgm:
+        b = load_audio(bgm)
         if len(b) == 0:
-            sys.exit("BGM படிக்க முடியல")
+            die("BGM படிக்க முடியல")
         b = np.tile(b, int(np.ceil(N / len(b))))[:N]
         f = int(1.5 * SR)
         b[:f] *= np.linspace(0, 1, f)
         b[-f:] *= np.linspace(1, 0, f)
-        mix += b * args.bgm_gain * duck
-    sfx = np.zeros(N, np.float32)
-    for s, p, g in sfx_events:
+        mix += b * bgm_gain * dk
+    for s_, p, g in sfx_events:
         x = load_audio(p)
-        i = int(s * SR)
-        sfx[i:i + len(x)] += x[:N - i] * g
-    mix += sfx
+        i = int(s_ * SR)
+        mix[i:i + len(x)] += x[:max(0, N - i)] * g
     peak = np.abs(mix).max()
     if peak > 0.97:                                    # clipping வராம
         mix *= 0.97 / peak
-    out = args.out
-    save_wav(out + ".wav", mix)
-    sh(["ffmpeg", "-v", "error", "-y", "-i", out + ".wav", "-b:a", "192k", out + ".mp3"])
-    json.dump(timeline, open(out + "_timeline.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    res = dict(wav=out + ".wav", mp3=out + ".mp3", srt=out + ".srt", json=out + "_timeline.json")
+    save_wav(res["wav"], mix)
+    sh(["ffmpeg", "-v", "error", "-y", "-i", res["wav"], "-b:a", "192k", res["mp3"]])
+    json.dump(timeline, open(res["json"], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
     def ts(x):
         h, r = divmod(x, 3600)
-        m, s = divmod(r, 60)
-        return f"{int(h):02}:{int(m):02}:{s:06.3f}".replace(".", ",")
-    with open(out + ".srt", "w", encoding="utf-8") as f:
+        m, s2 = divmod(r, 60)
+        return f"{int(h):02}:{int(m):02}:{s2:06.3f}".replace(".", ",")
+    with open(res["srt"], "w", encoding="utf-8") as f:
         for e in timeline:
             f.write(f"{e['n']}\n{ts(e['start'])} --> {ts(e['end'])}\n{e['speaker']}: {e['text']}\n\n")
-    if args.video:
+    if natural:
+        res["script_used"] = out + "_script_used.txt"
+    if video:
         vd = float(sh(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                       args.video]).stdout.decode().strip())
+                       video]).stdout.decode().strip())
         print(f"வீடியோ {vd:.1f}s | ஆடியோ {total:.1f}s")
-        sh(["ffmpeg", "-v", "error", "-y", "-i", args.video, "-i", out + ".wav", "-map", "0:v:0",
+        res["mp4"] = out + ".mp4"
+        sh(["ffmpeg", "-v", "error", "-y", "-i", video, "-i", res["wav"], "-map", "0:v:0",
             "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-af", "apad", "-t",
-            f"{max(vd, total):.2f}", out + ".mp4"])
-    print(f"\n✅ முடிஞ்சது -> {out}.wav / .mp3 / .srt / _timeline.json" + (" / .mp4" if args.video else ""))
-    print("பயன்படுத்தியது:", eng.used, "| நீளம்:", f"{total:.1f}s")
+            f"{max(vd, total):.2f}", res["mp4"]])
+    res.update(used=eng.used, seconds=round(total, 1), lines=n, omni_err=eng.omni_err)
+    P(100, "✅ முடிஞ்சது")
+    return res
+
+
+def make(args):
+    res = run(args.script, args.out, bgm=args.bgm, bgm_gain=args.bgm_gain, duck=args.duck,
+              sfx_dir=args.sfx_dir, video=args.video, gap=args.gap, tail=args.tail, engine=args.engine,
+              natural=args.natural, refs_dir=args.refs_dir)
+    print(f"\n✅ முடிஞ்சது -> {args.out}.wav / .mp3 / .srt / _timeline.json" + (" / .mp4" if args.video else ""))
+    print("பயன்படுத்தியது:", res["used"], "| நீளம்:", f"{res['seconds']}s")
 
 
 def ref(args):
@@ -306,6 +518,8 @@ if __name__ == "__main__":
     m.add_argument("--gap", type=float, default=0.35, help="வரிகளுக்கு இடையே இடைவெளி (வினாடி)")
     m.add_argument("--tail", type=float, default=1.0)
     m.add_argument("--engine", choices=["omni", "edge", "dummy"], help="கட்டாயப்படுத்த (default: auto)")
+    m.add_argument("--natural", action="store_true", help="Gemini மூலம் பேச்சு நடைக்கு மாற்று")
+    m.add_argument("--refs-dir", help="PAATI.wav, MEENA.wav மாதிரி குரல் இருக்கும் folder")
     m.set_defaults(fn=make)
     r = sp.add_parser("ref")
     r.add_argument("--video", required=True)
@@ -314,4 +528,7 @@ if __name__ == "__main__":
     r.add_argument("--out", required=True)
     r.set_defaults(fn=ref)
     a = ap.parse_args()
-    a.fn(a)
+    try:
+        a.fn(a)
+    except ValueError as e:
+        sys.exit(f"❌ {e}")
