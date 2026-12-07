@@ -130,13 +130,13 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - **kNN-VC (free, MIT, `bshall/knn-vc`)**: OmniVoice-la uruvaana ovvoru variyaiyum character-oda *ellaa suththamaana asal pechu* (matching set) vaichchu asal nadigar kural-ukku maatrum. Per-line A/B: speaker similarity `KNN_MIN_GAIN`(0.04) mela munnera + Whisper purigiradhu na mattum maatrum, illaina OmniVoice original. Character-ku asal pechu `KNN_MIN_SEC` (20s)-ku kammi na skip. `KNN_VC=0` na off. torch.hub GitHub-la irundhu download (Kaggle internet ON).
 - Telegram report: "அசல் குரல் மாற்றி (kNN-VC): X/Y வரிகள்", "N நடு இடைவெளி சரி".
 
-## Voice stability / natural-pause settings (new)
+## Optional voice tuning settings (all OFF by default = original behaviour)
 
 | Env var | Default | What it does |
 |---|---|---|
-| `OMNI_POS_TEMP` | `1.0` | OmniVoice `position_temperature`. Upstream default is 5.0 (very random, can cause mid-line stalls). `0` = most stable, `5` = old behaviour |
-| `OMNI_CLASS_TEMP` | `0.0` | OmniVoice `class_temperature` |
-| `OMNI_STEPS` | `32` | OmniVoice diffusion steps (more = better, slower) |
-| `PAUSE_MAX` | `0.18` | Silence inside a line longer than this (sec) is cut down to it (was 0.35) |
-| `TTS_TEXT_CLEAN` | `1` | Removes `...`, ` - `, quotes, and commas after tiny words before sending text to TTS |
-| `ASR_MODEL_TA` | `vasista22/whisper-tamil-medium` | Tamil-specific Whisper used to verify generated Tamil lines (falls back to `ASR_MODEL` if it cannot load) |
+| `OMNI_POS_TEMP` | off (`-1`) | OmniVoice `position_temperature`. Upstream default is 5.0. Set `0`-`3` to test more stable delivery |
+| `OMNI_CLASS_TEMP` | off (`-1`) | OmniVoice `class_temperature` |
+| `OMNI_STEPS` | off (`0`) | OmniVoice diffusion steps (e.g. 48 = better, slower) |
+| `PAUSE_MAX` | `0.35` | Silence inside a line longer than this (sec) is cut down to it |
+| `TTS_TEXT_CLEAN` | `0` | `1` removes `...`, ` - `, quotes and commas after tiny words before TTS |
+| `ASR_MODEL_TA` | empty | e.g. `vasista22/whisper-tamil-medium` to verify Tamil lines with a Tamil-specific Whisper |
