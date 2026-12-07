@@ -106,6 +106,7 @@ class Job:
         self.cancel = threading.Event()      # tamil_dub idhai paarkkum
         self.task = None                     # download / upload asyncio task
         self.status = None                   # progress message
+        self.ref = None                      # Silent video: user anuppina reference voice file path (illaina auto voice)
         self.msg, self.pct, self.shown = "வரிசையில் காத்திருக்கு...", 0, None
         self.t0 = time.time()
 
@@ -340,6 +341,93 @@ async def on_small(event):
         shutil.rmtree(work, ignore_errors=True)
 
 
+WAIT_REF = {}      # user_id -> (panel_id, time)  Reference voice-kaaga kaathirukkum
+REF_TTL = 600      # 10 nimisham mattum kaathirukkum (appuram vera video-va reference-aa edukkaadhu)
+REF_ASK_TEXT = ("🔇 Silent video (audio இல்லாத வீடியோ)\n\n"
+                "🎤 Reference voice கொடுக்கிறீங்களா?\n\n"
+                "• ஆமா -> உங்க voice message / audio / video அனுப்புங்க. அந்த குரல்ல (video-ன்னா குரல் மட்டும் எடுத்து) எல்லா வசனமும் பேசும் "
+                "(GPU வேணும்)\n"
+                "• இல்ல -> bot தானா ஒரு குரல் எடுத்துக்கும்\n\n"
+                "🎵 BGM: காட்சிக்கு ஏத்த மாதிரி (காதல் / திகில் / ஆக்ஷன் / சோகம்...) தானா மாறும்.")
+REF_WAIT_TEXT = ("🎤 இப்போ Reference voice அனுப்புங்க:\n"
+                 "• voice message, audio file, அல்லது video (video-ன்னா குரல் மட்டும் எடுத்துக்குவேன்)\n"
+                 "• 5-30 நொடி, ஒரே ஆள் தெளிவா பேசணும் (BGM / சத்தம் குறைவா இருந்தா நல்லது)\n\n"
+                 "⏳ 10 நிமிடத்துக்குள்ள அனுப்புங்க. வேணாம்னா கீழ உள்ள பட்டன் அழுத்துங்க.")
+
+
+async def launch_job(pd, pid, silent, ref_path=None, cb=None):
+    """Panel-ல இருந்து job-a queue-la podum. silent=True -> Silent video (ref_path இருந்தா அந்த குரல்)."""
+    PENDING.pop(pid, None)
+    WAIT_REF.pop(pd["user_id"], None)
+    if silent:                                           # audio illaadha video: Tamil only, ORE mp4/mkv, mozhi thervu thevai illa
+        fmt, send, langs = ("mkv" if pd["fmt"] == "mkv" else "mp4"), (pd["send"] if pd["fmt"] != "mkv" else "document"), ["ta"]
+    else:
+        fmt, send, langs = eff_fmt(pd), eff_send(pd), list(pd["langs"])
+        p = prefs(pd["user_id"])
+        p["fmt"], p["send"], p["langs"] = pd["fmt"], pd["send"], langs
+    ev = pd["event"]
+    job = Job(ev, fmt, send, langs, "silent" if silent else "dub")
+    job.ref = ref_path
+    JOBS[job.id] = job
+    pos = queue.qsize() + (1 if ACTIVE["job"] else 0) + 1
+    if silent:
+        vtxt = "🎤 Reference குரல்" if ref_path else "🤖 Auto குரல்"
+        job.msg = f"வரிசை எண்: {pos}\n🔇 Silent video: Subtitle → {vtxt} + காட்சிக்கு ஏத்த BGM 🎵\nFormat: {fmt.upper()}"
+    else:
+        job.msg = f"வரிசை எண்: {pos}\n" + describe(fmt, send, langs)
+    job.status = pd["panel"]
+    if cb is not None:
+        try:
+            await cb.answer("தொடங்குது 🚀")
+        except Exception:  # noqa
+            pass
+    try:
+        await job.status.edit(job.msg + f"\n\n{bar(0)}", buttons=job.buttons())
+    except Exception:  # noqa
+        job.status = await ev.reply(job.msg + f"\n\n{bar(0)}", buttons=job.buttons())
+    write_state()
+    await queue.put(job)
+
+
+def _is_ref_msg(e):
+    w = WAIT_REF.get(e.sender_id)
+    return bool(w) and time.time() - w[1] < REF_TTL and e.file is not None
+
+
+@client.on(events.NewMessage(func=_is_ref_msg))
+async def on_ref_voice(event):
+    """Reference voice-kaaga kaathirukkum pothu vara voice / audio / video-va reference-aa edukkum (pudhu dub video-va edukkaadhu)."""
+    if ALLOWED and event.sender_id not in ALLOWED:
+        return
+    uid = event.sender_id
+    w = WAIT_REF.get(uid)
+    pd = PENDING.get(w[0]) if w else None
+    if not pd:
+        WAIT_REF.pop(uid, None)
+        return                                           # panel காலாவதி -> சாதாரணமா on_file பாத்துக்கும்
+    m = event.message
+    mt = (getattr(event.file, "mime_type", "") or "").lower()
+    if not (m.voice or m.audio or m.video or m.video_note or mt.startswith(("audio/", "video/"))):
+        await event.reply("🎤 Voice message / audio / video மட்டும் அனுப்புங்க. (Auto voice வேணும்னா மேல உள்ள பட்டன் அழுத்துங்க)")
+        raise events.StopPropagation
+    if (getattr(event.file, "size", 0) or 0) > 300_000_000:
+        await event.reply("⚠️ File ரொம்ப பெருசு. Reference-க்கு 300MB-க்குள்ள (சின்ன clip) அனுப்புங்க.")
+        raise events.StopPropagation
+    st = await event.reply("⬇️ Reference voice எடுக்குறேன்...")
+    os.makedirs(os.path.join(BASE, "refs"), exist_ok=True)
+    try:
+        path = await event.download_media(file=os.path.join(BASE, "refs", f"{uid}_{w[0]}"))
+    except Exception as e:  # noqa
+        await st.edit(f"❌ Reference எடுக்க முடியல: {str(e)[:150]}\nமறுபடி அனுப்புங்க.")
+        raise events.StopPropagation
+    if not path:
+        await st.edit("❌ Reference எடுக்க முடியல. மறுபடி அனுப்புங்க.")
+        raise events.StopPropagation
+    await st.edit("✅ Reference voice கிடைச்சுது. தொடங்குறேன் 🚀")
+    await launch_job(pd, w[0], True, path, None)
+    raise events.StopPropagation
+
+
 @client.on(events.NewMessage(func=lambda e: e.file is not None))
 async def on_file(event):
     if ALLOWED and event.sender_id not in ALLOWED:
@@ -367,7 +455,7 @@ def _owner_ok(event, pd):
     return event.sender_id == pd["user_id"] or (ALLOWED and event.sender_id in ALLOWED)
 
 
-@client.on(events.CallbackQuery(pattern=rb"(sel|fmt|snd|go|sil|x):(\d+)(?::(\w+))?"))
+@client.on(events.CallbackQuery(pattern=rb"(sel|fmt|snd|go|sil|rf|x):(\d+)(?::(\w+))?"))
 async def on_panel(event):
     kind = event.data_match.group(1).decode()
     pid = int(event.data_match.group(2))
@@ -418,28 +506,37 @@ async def on_panel(event):
         await event.answer()
         await refresh_panel(pd, pid)
         return
-    # ---- go / sil ----
-    PENDING.pop(pid, None)
-    silent = kind == "sil"
-    if silent:                                           # audio illaadha video: Tamil only, ORE mp4/mkv, mozhi thervu thevai illa
-        fmt, send, langs = ("mkv" if pd["fmt"] == "mkv" else "mp4"), (pd["send"] if pd["fmt"] != "mkv" else "document"), ["ta"]
-    else:
-        fmt, send, langs = eff_fmt(pd), eff_send(pd), list(pd["langs"])
-        p = prefs(pd["user_id"])
-        p["fmt"], p["send"], p["langs"] = pd["fmt"], pd["send"], langs
-    ev = pd["event"]
-    job = Job(ev, fmt, send, langs, "silent" if silent else "dub")
-    JOBS[job.id] = job
-    pos = queue.qsize() + (1 if ACTIVE["job"] else 0) + 1
-    job.msg = f"வரிசை எண்: {pos}\n" + ("🔇 Silent video: Subtitle → நிலையான குரல் + BGM\nFormat: " + fmt.upper() if silent else describe(fmt, send, langs))
-    job.status = pd["panel"]
-    await event.answer("தொடங்குது 🚀")
-    try:
-        await job.status.edit(job.msg + f"\n\n{bar(0)}", buttons=job.buttons())
-    except Exception:  # noqa
-        job.status = await ev.reply(job.msg + f"\n\n{bar(0)}", buttons=job.buttons())
-    write_state()
-    await queue.put(job)
+    # ---- silent: reference voice kelvi ----
+    if kind == "sil":
+        await event.answer()
+        try:
+            await pd["panel"].edit(REF_ASK_TEXT, buttons=[
+                [Button.inline("🎤 ஆமா, Reference voice தரேன்", data=f"rf:{pid}:yes".encode())],
+                [Button.inline("🤖 இல்ல, Auto voice போதும்", data=f"rf:{pid}:no".encode())],
+                [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]])
+        except Exception as e:  # noqa
+            print("ref ask edit fail:", str(e)[:120])
+        return
+    if kind == "rf":
+        if arg == "back":
+            WAIT_REF.pop(pd["user_id"], None)
+            await event.answer()
+            await refresh_panel(pd, pid)
+            return
+        if arg == "yes":
+            WAIT_REF[pd["user_id"]] = (pid, time.time())
+            await event.answer("Reference voice அனுப்புங்க 🎤")
+            try:
+                await pd["panel"].edit(REF_WAIT_TEXT, buttons=[
+                    [Button.inline("🤖 வேணாம், Auto voice போதும்", data=f"rf:{pid}:no".encode())],
+                    [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]])
+            except Exception as e:  # noqa
+                print("ref wait edit fail:", str(e)[:120])
+            return
+        await launch_job(pd, pid, True, None, event)       # rf:no -> auto voice
+        return
+    # ---- go ----
+    await launch_job(pd, pid, False, None, event)
 
 
 def cancel_job(job):
@@ -548,7 +645,7 @@ async def worker():
                 job.pct = max(job.pct, pct)
 
             if job.mode == "silent":
-                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel)
+                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel, job.ref)
             else:
                 out = await asyncio.to_thread(tamil_dub.dub, src, folder, progress, job.fmt, job.cancel, job.langs)
             if job.cancel.is_set():
@@ -578,6 +675,11 @@ async def worker():
             await render(job, final=f"❌ பிழை: {str(e)[:300]}\n\nஅதே வீடியோவை மறுபடி அனுப்புங்க - முடிஞ்ச வேலை திரும்ப செய்ய வேண்டாம்.")
         finally:
             stop.set()
+            if job.ref:
+                try:
+                    os.remove(job.ref)
+                except Exception:  # noqa
+                    pass
             if not keep_folder:
                 shutil.rmtree(folder, ignore_errors=True)
             JOBS.pop(job.id, None)

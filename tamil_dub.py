@@ -3155,7 +3155,13 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     print(f"[4] {len(lines)} varigalukku {L['name']} kural uruvaakkurom...")
     if VOICE_MODE != "fixed" and omni_load():
         _P("🧠 OmniVoice குரல்களை தயார் பண்றேன்...", p0)
-        omni_prepare_refs(chars, lines, edge_voices, lang)
+        if SILENT_REF.get("path"):                       # Silent video: user கொடுத்த reference குரல் -> எல்லா வரிக்கும் அதே குரல்
+            OMNI["refs"] = {cid: (SILENT_REF["path"], None) for cid in chars}   # text இல்ல -> OmniVoice தானே கேட்டு எடுக்கும்
+            OMNI["ref_stats"], OMNI["refs_emo"] = {}, {}
+            KNN["sets"], KNN["cent"] = {}, {}
+            print(f"  OmniVoice reference (user கொடுத்தது): {os.path.basename(SILENT_REF['path'])}")
+        else:
+            omni_prepare_refs(chars, lines, edge_voices, lang)
     todo = [i for i in range(len(lines)) if str(texts[i]).strip()]
     first_edge = L["edge"]["male"][0]
     env = orig_envelope() if LOUD_MATCH else None
@@ -4514,10 +4520,180 @@ def mix_silent(total, lines, audios, bgm):
     return path
 
 
-def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None):
-    """Audio / BGM illaadha, Tamil subtitle mattum irukkura video -> subtitle-a ovvoru character-kum ORE kural-la pesa vechchu + BGM serththu
-    audio-oda video tharum. (Bot-la 'Silent video' button idhai kooppidum)"""
-    global WORK, OUTPUT_VIDEO, CANCEL, _P, VOICE_MODE, OMNI_ENABLE
+# ------------------- Silent video: reference குரல் + காட்சிக்கு ஏத்த BGM -------------------
+try:                                                               # scene_bgm.py (அதே folder-ல இருக்கணும்)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import scene_bgm
+except Exception as _e:  # noqa
+    scene_bgm = None
+    print("  scene_bgm.py இல்ல/படிக்க முடியல -> பழைய BGM முறை:", str(_e)[:100])
+
+SCENE_BGM     = os.environ.get("SCENE_BGM", "1") != "0"           # 1 -> காட்சிக்கு ஏத்த BGM (love / horror / action ...). 0 -> பழைய ஒரே BGM
+SCENE_MIN_SEC = float(os.environ.get("SCENE_MIN_SEC", "8"))       # இதைவிட குட்டி காட்சிக்கு தனி BGM போடாது (BGM அடிக்கடி மாறாம இருக்க)
+SCENE_XFADE   = float(os.environ.get("SCENE_XFADE", "2.0"))       # காட்சி மாறும்போது BGM மெல்ல மாறும் நேரம் (நொடி)
+REF_VOICE_MAX_SEC = float(os.environ.get("REF_VOICE_MAX_SEC", "12"))   # reference-ல இருந்து எடுக்கும் அதிகபட்ச நீளம்
+REF_VOICE_MIN_SEC = float(os.environ.get("REF_VOICE_MIN_SEC", "2.5"))
+SILENT_REF = {"path": None}                                       # Silent video-க்கு user கொடுத்த reference clip (step_tts பார்க்கும்)
+
+
+def prepare_ref_voice(src):
+    """User அனுப்பின voice / audio / video-ல இருந்து குரல் மட்டும் எடுத்து OmniVoice reference clip (24k mono wav) உருவாக்கும்.
+    Video-வா இருந்தா BGM / சத்தம் நீக்கி குரல் மட்டும் (demucs), அப்புறம் தெளிவா பேசுற பகுதி (<= REF_VOICE_MAX_SEC) எடுக்கும்."""
+    wd = os.path.join(WORK, "refvoice")
+    os.makedirs(wd, exist_ok=True)
+    raw = os.path.join(wd, "raw.wav")
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-t", "120", "-ac", "2", "-ar", "44100",
+                        "-c:a", "pcm_s16le", raw], capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(raw) or os.path.getsize(raw) < 20000:
+        raise RuntimeError("Reference-ல audio கிடைக்கல (" + (r.stderr or "")[-120:].strip() + ")")
+    voc = raw
+    try:                                                           # BGM / noise நீக்கி குரல் மட்டும்
+        _, voc = _demucs_run(raw, os.path.join(wd, "sep"), gpu_info()[0])
+        print("  reference: demucs-ல குரல் மட்டும் பிரிச்சாச்சு")
+    except Cancelled:
+        raise
+    except Exception as e:  # noqa
+        print("  reference demucs skip (அசல் audio-வே பயன்படும்):", str(e)[:120])
+        voc = raw
+    rr = subprocess.run(["ffmpeg", "-v", "error", "-i", voc, "-ac", "1", "-ar", str(SR), "-f", "f32le", "-"], capture_output=True)
+    x = np.frombuffer(rr.stdout, dtype=np.float32).copy()
+    hop = int(0.025 * SR)
+    nfr = len(x) // hop
+    if nfr < int(REF_VOICE_MIN_SEC / 0.025):
+        raise RuntimeError("Reference மிகக் குறுகியது. குறைந்தது 4-5 நொடி தெளிவா பேசுற voice அனுப்புங்க.")
+    fr = x[: nfr * hop].reshape(nfr, hop)
+    rms = np.sqrt((fr ** 2).mean(axis=1))
+    loud = rms[rms > 0.002]
+    if len(loud) == 0:
+        raise RuntimeError("Reference-ல குரல் எதுவும் கேக்கல (அமைதியா இருக்கு).")
+    thr = max(0.008, 0.2 * float(np.percentile(loud, 90)))
+    act = np.convolve((rms > thr).astype(int), np.ones(13), "same") > 0       # 0.3s வரை சின்ன இடைவெளி = பேச்சு தான்
+    win = int(REF_VOICE_MAX_SEC / 0.025)
+    if nfr <= win:
+        a, b = 0, nfr
+    else:
+        cs = np.concatenate([[0], np.cumsum(act)])
+        best_s, best_v = 0, -1
+        for st in range(0, nfr - win + 1, 20):
+            v = cs[st + win] - cs[st]
+            if v > best_v:
+                best_s, best_v = st, v
+        a, b = best_s, best_s + win
+    seg = trim_silence(x[a * hop: b * hop])
+    if len(seg) < int(REF_VOICE_MIN_SEC * SR):
+        raise RuntimeError("Reference-ல தெளிவான குரல் போதுமான அளவு இல்ல (குறைந்தது 3 நொடி தெளிவா பேசணும்).")
+    pk = float(np.abs(seg).max())
+    if pk > 0:
+        seg = seg * (0.9 / pk)
+    path = os.path.join(wd, "ref_voice.wav")
+    write_wav(path, seg.astype(np.float32), SR)
+    print(f"  reference குரல் clip: {len(seg) / SR:.1f}s")
+    return path
+
+
+MOOD_PROMPT = """This video has NO audio (a silent clip). The Tamil dialogue (subtitles) with times is given below to help you.
+Split THIS clip into SCENES and choose the best background-music mood for each scene by what you SEE and the story.
+Allowed moods: romantic, horror, suspense, action, sad, happy, calm, epic.
+romantic = love / couple / affection / wedding. horror = ghost / scary / dark / blood. suspense = thriller / tension / investigation / danger building.
+action = fight / chase / anger / shouting. sad = crying / loss / emotional. happy = comedy / fun / celebration. calm = normal talking / peaceful / daily life.
+epic = hero entry / mass moment / triumph.
+Times are MM:SS.s relative to the start of THIS clip. Scenes must cover the whole clip without gaps; each scene at least 6 seconds; change mood only when the scene really changes.
+Dialogue:
+{dialogue}
+Return ONLY JSON: {{"scenes":[{{"start":"MM:SS.s","end":"MM:SS.s","mood":"romantic"}}]}}"""
+
+
+def _mmss(t):
+    return f"{int(t // 60):02d}:{t % 60:04.1f}"
+
+
+def scene_plan(video, total, lines):
+    """காட்சி வாரியா BGM mood plan: Gemini வீடியோவை பார்த்து -> [{start,end,mood}]. Gemini முடியலன்னா வசனத்தோட emotion-ல இருந்து."""
+    cache = os.path.join(WORK, "scene_plan.json")
+    if os.path.exists(cache):
+        try:
+            with open(cache, encoding="utf-8") as f:
+                plan = json.load(f)
+            if plan:
+                print(f"  scene plan cache: {len(plan)} காட்சிகள்")
+                return plan
+        except Exception:  # noqa
+            pass
+    fb = scene_bgm.plan_from_lines(lines, total)
+    scenes, ok_chunks = [], 0
+    try:
+        proxy = make_proxy(video)
+        step = CHUNK_MIN * 60
+        n = max(1, int(np.ceil(total / step)))
+        for i in range(n):
+            check_cancel()
+            off = i * step
+            end = min(total, off + step)
+            _P(f"🎬 காட்சிகளை பாத்து BGM mood தேர்ந்தெடுக்கிறேன் ({i + 1}/{n})", 82 + 4 * i / n)
+            dia = "\n".join(f"{_mmss(l['start'] - off)} {l.get('speaker', '')}: {str(l.get('tamil', ''))[:90]}"
+                            for l in lines if off <= l["start"] < end)[:6000] or "(no dialogue)"
+            clip = os.path.join(WORK, f"mood_chunk_{i}.mp4")
+            cut_clip(proxy, off, step, clip)
+            data = None
+            for attempt in range(2):
+                try:
+                    for _ in range(max(1, len(KEYS)) * 2):
+                        try:
+                            f = upload_wait(clip)
+                            resp = gen([f, MOOD_PROMPT.format(dialogue=dia)],
+                                       types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2),
+                                       what="scene-mood")
+                            try:
+                                client.files.delete(name=f.name)
+                            except Exception:  # noqa
+                                pass
+                            data = parse_json(resp.text)
+                            break
+                        except KeyRotated:
+                            continue
+                    if data:
+                        break
+                except Cancelled:
+                    raise
+                except Exception as e:  # noqa
+                    print(f"  scene mood chunk {i + 1} fail (try {attempt + 1}/2): {str(e)[:140]}")
+                    time.sleep(4)
+            got = []
+            for sc in (data or {}).get("scenes", []):
+                try:
+                    a, b = ts_to_sec(sc["start"]) + off, ts_to_sec(sc["end"]) + off
+                    if b > a:
+                        got.append({"start": a, "end": min(b, end), "mood": sc.get("mood", "calm")})
+                except Exception:  # noqa
+                    continue
+            if got:
+                ok_chunks += 1
+                scenes += got
+            else:                                                 # இந்த பகுதிக்கு Gemini வரல -> வசன emotion plan
+                scenes += [dict(s_, start=max(s_["start"], off), end=min(s_["end"], end)) for s_ in fb
+                           if s_["end"] > off and s_["start"] < end]
+    except Cancelled:
+        raise
+    except Exception as e:  # noqa
+        print("  scene plan Gemini fail:", str(e)[:150])
+        scenes = []
+    if not scenes:
+        scenes = fb
+    plan = scene_bgm.clean_plan(scenes, total, SCENE_MIN_SEC)
+    print(f"  scene plan: {len(plan)} காட்சிகள் (Gemini {ok_chunks} பகுதி)")
+    try:
+        with open(cache, "w", encoding="utf-8") as f:
+            json.dump(plan, f, ensure_ascii=False)
+    except Exception:  # noqa
+        pass
+    return plan
+
+
+def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice=None):
+    """Audio / BGM இல்லாத, Tamil subtitle மட்டும் இருக்கிற video -> subtitle-ஐ பேச வச்சு + காட்சிக்கு ஏத்த BGM சேர்த்து audio-வோட video தரும்.
+    ref_voice = user அனுப்பின voice / audio / video path (OmniVoice-ல அந்த குரல்ல பேசும்; GPU வேணும்).
+    ref_voice இல்லன்னா தானா (edge-tts நிலையான குரல்). (Bot-ல 'Silent video' button இதை கூப்பிடும்)"""
+    global WORK, OUTPUT_VIDEO, CANCEL, _P, VOICE_MODE, OMNI_ENABLE, _OMNI_ENSURED
     CANCEL = cancel if cancel is not None else threading.Event()
 
     def _P(msg=None, pct=None):  # noqa: F811
@@ -4532,12 +4708,32 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None):
     OUTPUT_VIDEO = os.path.join(job_dir, f"dubbed_silent.{fmt}")
     os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
     old = (VOICE_MODE, OMNI_ENABLE)
-    VOICE_MODE, OMNI_ENABLE = "fixed", False                 # clone illa: ovvoru character-kum nilaiyaana kural
+    VOICE_MODE, OMNI_ENABLE = "fixed", False                 # reference இல்ல: ஒவ்வொரு character-கும் நிலையான குரல்
+    SILENT_REF["path"] = None
+    used_ref = False
     try:
         REPORT.clear()
         SUBS.clear()
         SONGS[:] = []
         total = duration(video)
+        if ref_voice and os.path.exists(ref_voice):
+            _P("🎤 Reference குரலை தயார் பண்றேன் (குரல் மட்டும் பிரிக்கிறேன்)...", 3)
+            try:
+                rp = prepare_ref_voice(ref_voice)
+                VOICE_MODE, OMNI_ENABLE = "clone", True
+                if not _OMNI_ENSURED:
+                    _OMNI_ENSURED = True
+                    ensure_omni_deps()
+                if OMNI["model"] is None:
+                    OMNI["tried"] = False
+                if omni_load() is None:
+                    raise RuntimeError("OmniVoice load ஆகல: " + str(OMNI.get("status") or REPORT.get("omni_status") or "GPU இல்ல?")[:150])
+                SILENT_REF["path"], used_ref = rp, True
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                VOICE_MODE, OMNI_ENABLE = "fixed", False
+                progress(f"⚠️ Reference குரல் பயன்படுத்த முடியல ({str(e)[:170]}) -> Auto குரல்ல தொடர்றேன்.")
         _P(f"🔇 Silent video: {total / 60:.1f} நிமிடம். Subtitle தேடுறேன்...", 5)
         script, screen = None, False
         found = find_input_subs(video)
@@ -4557,15 +4753,35 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None):
             raise RuntimeError("Subtitle எதுவும் கிடைக்கல (track-உம் இல்ல, screen-ல படிக்கவும் முடியல).")
         lines, chars = script["lines"], script["characters"]
         ev = assign_edge_voices(chars, "ta")
-        progress("🎤 குரல்கள்: " + ", ".join(f"{c}={v[0].split('-')[-1].replace('Neural', '')}" for c, v in ev.items()))
+        if used_ref:
+            progress("🎤 குரல்: நீங்க கொடுத்த reference குரல் (எல்லா வரிக்கும் அதே குரல்)")
+        else:
+            progress("🎤 குரல்கள்: " + ", ".join(f"{c}={v[0].split('-')[-1].replace('Neural', '')}" for c, v in ev.items()))
         _P(f"{len(lines)} வரிகள், {len(chars)} characters. குரல் உருவாக்குறேன்...", 32)
         texts = [str(l.get("tamil", "")) for l in lines]
         audios = step_tts(script, texts, "ta", 32, 80)
         if STATS.get("tts_failed"):
             progress(f"⚠️ {STATS['tts_failed']} வரிகளுக்கு குரல் வரல. மறுபடி அனுப்பிப் பாருங்க.")
+        if used_ref:
+            free_gpu()
         _P("🎵 BGM தயார் பண்றேன்...", 82)
-        bgm, bgm_name = build_bgm(total, lines)
-        _P("🎬 குரல் + BGM கலக்கிறேன்...", 88)
+        bgm, bgm_name = None, ""
+        if SCENE_BGM and scene_bgm is not None:
+            try:
+                plan = scene_plan(video, total, lines)
+                _P("🎵 காட்சிக்கு ஏத்த BGM உருவாக்குறேன்...", 86)
+                bgm, bgm_name = scene_bgm.render_scene_bgm(plan, total, BGM_DIR, BGM_SR, SCENE_XFADE)
+                if len(plan) > 1 or plan[0]["mood"] != "calm":
+                    desc = "; ".join(f"{_mmss(p_['start'])} {scene_bgm.MOOD_TA.get(p_['mood'], p_['mood'])}" for p_ in plan[:12])
+                    progress("🎞 காட்சி BGM: " + desc + (" ..." if len(plan) > 12 else ""))
+            except Cancelled:
+                raise
+            except Exception as e:  # noqa
+                print("  scene BGM fail -> பழைய BGM:", str(e)[:150])
+                bgm = None
+        if bgm is None:
+            bgm, bgm_name = build_bgm(total, lines)
+        _P("🎬 குரல் + BGM கலக்கிறேன்...", 90)
         mixwav = mix_silent(total, lines, audios, bgm)
         del bgm
         inputs = ["-i", video, "-i", mixwav]
@@ -4595,12 +4811,13 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None):
                                    + [OUTPUT_VIDEO], capture_output=True, text=True)
             if r.returncode != 0:
                 raise RuntimeError("ffmpeg mux fail: " + r.stderr[-300:])
-        progress(f"📊 {len(lines)} வரிகள் | குரல்: edge-tts நிலையான குரல் | BGM: {bgm_name} | subtitle: "
-                 f"{'screen-ல இருந்து' if screen else 'track-ல இருந்து'}")
+        progress(f"📊 {len(lines)} வரிகள் | குரல்: {'reference குரல் clone (OmniVoice)' if used_ref else 'edge-tts நிலையான குரல்'} | "
+                 f"BGM: {bgm_name} | subtitle: {'screen-ல இருந்து' if screen else 'track-ல இருந்து'}")
         print(f"\nMudinjadhu -> {OUTPUT_VIDEO}")
         return OUTPUT_VIDEO
     finally:
         VOICE_MODE, OMNI_ENABLE = old
+        SILENT_REF["path"] = None
 
 
 if __name__ == "__main__":
