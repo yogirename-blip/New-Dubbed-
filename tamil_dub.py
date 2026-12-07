@@ -163,27 +163,73 @@ def _ver_tuple(v):
     return tuple(out)
 
 
+_OMNI_TEST = ("import torch, soxr\n"
+              "from transformers import HiggsAudioV2TokenizerModel\n"
+              "from omnivoice import OmniVoice\n")
+OMNI_BOOT = {"ok": None, "err": ""}
+_PIPMAP = {"sklearn": "scikit-learn", "cv2": "opencv-python-headless", "PIL": "pillow", "yaml": "pyyaml"}
+
+
+def _pip(args, timeout=1500):
+    cmd = [sys.executable, "-m", "pip", "install", "--no-input", "--disable-pip-version-check", "-q"] + list(args)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            print("  pip fail:", " ".join(args), "->", (r.stderr or r.stdout)[-400:].replace("\n", " "))
+        return r.returncode == 0
+    except Exception as e:  # noqa
+        print("  pip error:", str(e)[:150])
+        return False
+
+
+def _omni_import_test():
+    """Puthu python process-la OmniVoice import aagudhaanu paarkkum (unmaiyaana error-a kaattum)."""
+    try:
+        r = subprocess.run([sys.executable, "-c", _OMNI_TEST], capture_output=True, text=True, timeout=900)
+    except Exception as e:  # noqa
+        return False, f"import test error: {e}"
+    if r.returncode == 0:
+        return True, ""
+    return False, (r.stderr or r.stdout).strip()[-1500:]
+
+
 def ensure_omni_deps():
-    """OmniVoice-ku transformers>=5.4.0 (HiggsAudioV2TokenizerModel) + soxr vendum. Illaina 'Could not import module HiggsAudioV2TokenizerModel'
-    nu load fail aagi Gemini/edge pothu kural-ku poidum (asal kural match aagaadhu)."""
+    """OmniVoice (asal kural clone) vendiya packages-a TANAA sari pannum. Munnaadi pip silent-a fail aagi 'OmniVoice vela seiyala'
+    nu varum; ippo unmaiyaana error-a padichu, adhukku thaguntha package-a install pannitu, marubadi test pannum."""
     if os.environ.get("OMNIVOICE", "1") == "0":
         return
-    try:
-        from importlib.metadata import version
-        tv = _ver_tuple(version("transformers"))
-    except Exception:  # noqa
-        tv = (0,)
-    upgraded = False
-    if tv < (5, 4, 0):
-        print(f"  transformers {'.'.join(map(str, tv))} romba pazhaya -> OmniVoice-ku 5.4.0+ upgrade pannuren...")
-        sh(f'{sys.executable} -m pip install -q -U "transformers>=5.4.0"', check=False)
-        upgraded = True
-    try:
-        import soxr  # noqa
-    except ImportError:
-        sh(f"{sys.executable} -m pip install -q soxr", check=False)
-    if upgraded and "transformers" in sys.modules and not os.environ.get("_ND_REEXEC"):
-        print("  transformers upgrade aachu -> process-a marubadi thodangurom (oru thadavai mattum)...")
+    had_tf = "transformers" in sys.modules
+    ok, err = _omni_import_test()
+    changed, tries, last_line = False, 0, None
+    while not ok and tries < 6:
+        tries += 1
+        line = (err.strip().splitlines() or ["?"])[-1][:220]
+        print(f"  OmniVoice import fail (try {tries}): {line}")
+        m = re.search(r"No module named '([\w\.\-]+)'", err)
+        if m:
+            mod = m.group(1).split(".")[0]
+            _pip([_PIPMAP.get(mod, mod)])
+        elif line == last_line:                       # same error thirumba -> adutha level
+            if tries <= 3:
+                _pip(["-U", "--pre", "transformers"])
+            else:
+                _pip(["-U", "git+https://github.com/huggingface/transformers.git"])
+        elif "HiggsAudioV2" in err or "transformers" in err.lower():
+            _pip(["-U", "transformers>=5.4.0", "huggingface_hub", "tokenizers", "soxr", "accelerate"])
+        elif "huggingface_hub" in err or "tokenizers" in err:
+            _pip(["-U", "huggingface_hub", "tokenizers"])
+        else:
+            _pip(["-U", "transformers>=5.4.0", "soxr", "accelerate", "omnivoice"])
+        last_line = line
+        changed = True
+        ok, err = _omni_import_test()
+    OMNI_BOOT.update(ok=ok, err=err)
+    if ok:
+        print("  OmniVoice packages OK" + (" (sari seyyappattathu)" if changed else ""))
+    else:
+        print("  ❌ OmniVoice packages sari aagala. Unmaiyaana error:\n" + err[-1200:])
+    if ok and changed and had_tf and not os.environ.get("_ND_REEXEC"):
+        print("  packages maaritchu -> process-a marubadi thodangurom (oru thadavai mattum)...")
         os.environ["_ND_REEXEC"] = "1"
         os.execv(sys.executable, [sys.executable] + sys.argv)
 
@@ -233,7 +279,17 @@ def _load_keys():
 
 KEYS = _load_keys()
 _KEY_I = [0]
-client = genai.Client(api_key=KEYS[0])
+GEMINI_TIMEOUT_MS = int(float(os.environ.get("GEMINI_TIMEOUT_SEC", "240")) * 1000)   # nindru pogaama (hang) irukka
+
+
+def _new_client(key):
+    try:
+        return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS))
+    except Exception:  # noqa  (pazhaya google-genai)
+        return genai.Client(api_key=key)
+
+
+client = _new_client(KEYS[0])
 print(f"Gemini keys: {len(KEYS)}")
 
 
@@ -244,7 +300,7 @@ class KeyRotated(Exception):
 def rotate_key():
     global client
     _KEY_I[0] = (_KEY_I[0] + 1) % len(KEYS)
-    client = genai.Client(api_key=KEYS[_KEY_I[0]])
+    client = _new_client(KEYS[_KEY_I[0]])
     REPORT["key_rotations"] = REPORT.get("key_rotations", 0) + 1
     print(f"  Gemini key maatrinom -> #{_KEY_I[0] + 1}/{len(KEYS)}")
 
@@ -647,7 +703,10 @@ def make_proxy(video):
 
 def upload_wait(path):
     f = retry(lambda: client.files.upload(file=path), what="upload")
+    _t0 = time.time()
     while getattr(f.state, "name", str(f.state)) == "PROCESSING":
+        if time.time() - _t0 > 900:
+            raise RuntimeError("Gemini file processing 15 nimisham aagiyum mudiyala")
         time.sleep(4)
         f = client.files.get(name=f.name)
     if getattr(f.state, "name", str(f.state)) != "ACTIVE":
@@ -2068,7 +2127,7 @@ def tts(text, voice, system):
                     _state["model"] = TTS_FALLBACK
                     return tts_once(text, voice, system, _state["model"], _state["use_system"])
             raise
-    return trim_silence(retry(go, what="tts"))
+    return trim_silence(retry(go, tries=2, base=3.0, what="tts"))
 
 
 _state_tts = {"fails": 0, "dead_until": 0.0}
@@ -2106,7 +2165,7 @@ def edge_tts_np(text, ev, emotion="neutral"):
     rate = EMO_RATE.get(emotion, 0)
 
     async def go():
-        await edge_tts.Communicate(text, voice, rate=f"{rate:+d}%", pitch=f"{hz:+d}Hz").save(mp3)
+        await _aio.wait_for(edge_tts.Communicate(text, voice, rate=f"{rate:+d}%", pitch=f"{hz:+d}Hz").save(mp3), timeout=60)
     try:
         _aio.run(go())
         sh(f'ffmpeg -y -i "{mp3}" -ac 1 -ar {SR} "{wav}"')
@@ -2243,13 +2302,16 @@ OMNI_FIT = os.environ.get("OMNI_FIT", "0") != "0"             # 1 -> neelamaana 
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
 NLLB_FALLBACK = os.environ.get("NLLB_FALLBACK", "1") != "0"   # 1 -> Gemini mozhipeyarkka mudiyaadha varigalai offline NLLB-200 mozhipeyarkkum
 EDGE_REF_TEXT = "வணக்கம், நான் உங்க கூட கொஞ்சம் பேசணும். இன்னைக்கு என்ன நடந்துச்சுன்னு சொல்லுங்க, நான் கேக்குறேன்."
-OMNI = {"model": None, "refs": {}, "tried": False, "fails": 0, "off_until": 0.0}
+OMNI = {"model": None, "refs": {}, "tried": False, "fails": 0, "off_until": 0.0, "status": ""}
+ALLOW_GENERIC_VOICE = os.environ.get("ALLOW_GENERIC_VOICE", "0") == "1"   # 1 -> OmniVoice illaina Gemini/edge pothu kural-la dub panni mudikkum
 _omni_lock = threading.Lock()
 
 
 def omni_load():
     """OmniVoice model-a (Hugging Face-la irundhu) onnu thadavai ethum. GPU illa / fail na None."""
     if OMNI["tried"]:
+        if OMNI["model"] is None and OMNI.get("status"):
+            REPORT["omni_status"] = OMNI["status"]
         return OMNI["model"]
     OMNI["tried"] = True
     if not OMNI_ENABLE:
@@ -2274,12 +2336,22 @@ def omni_load():
                                                   dtype=torch.float16)
         print("  OmniVoice ready")
     except Exception as e:  # noqa
-        print("  OmniVoice load fail:", str(e)[:200])
+        import traceback
+        tb = traceback.format_exc()
+        print("  OmniVoice load fail:\n" + tb[-1800:])
         _m = str(e)
-        if "Higgs" in _m or "soxr" in _m:
-            REPORT["omni_status"] = "transformers>=5.4.0 + soxr vendum (pip install -U 'transformers>=5.4.0' soxr, appuram bot-a restart)"
-        else:
-            REPORT["omni_status"] = "load fail: " + _m[:80]
+        last = ([l for l in tb.strip().splitlines() if l.strip()] or [_m])[-1][:170]
+        hint = ""
+        if "Higgs" in _m or "soxr" in _m or "transformers" in _m:
+            hint = " | pip install -U 'transformers>=5.4.0' soxr omnivoice, appuram bot restart"
+        elif any(w in _m.lower() for w in ("connection", "resolve", "offline", "max retries", "timed out")):
+            hint = " | Kaggle internet ON-a?"
+        elif "out of memory" in _m.lower():
+            hint = " | GPU memory illa - bot restart"
+        if OMNI_BOOT.get("ok") is False and OMNI_BOOT.get("err"):
+            last = (OMNI_BOOT["err"].strip().splitlines() or [last])[-1][:170]
+        OMNI["status"] = "load fail: " + last + hint
+        REPORT["omni_status"] = OMNI["status"]
         OMNI["model"] = None
     return OMNI["model"]
 
@@ -3179,8 +3251,10 @@ def _asr_pipe(lang_name="english"):
             from transformers import pipeline
             if not torch.cuda.is_available():
                 raise RuntimeError("GPU illa -> ASR check off")
-            _ASR["pipes"][key] = pipeline("automatic-speech-recognition", model=key, device=0,
-                                          torch_dtype=torch.float16)
+            try:
+                _ASR["pipes"][key] = pipeline("automatic-speech-recognition", model=key, device=0, dtype=torch.float16)
+            except TypeError:                       # pazhaya transformers
+                _ASR["pipes"][key] = pipeline("automatic-speech-recognition", model=key, device=0, torch_dtype=torch.float16)
             print(f"  ASR model ready: {key}")
         except Exception as e:  # noqa
             print(f"  ASR model load fail ({key}):", str(e)[:150])
@@ -3926,6 +4000,13 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
     AUDIO_PLAN["lufs"] = measure_lufs(video) if LOUDNORM else None
     if AUDIO_PLAN["lufs"] is not None:
         print(f"  asal video loudness: {AUDIO_PLAN['lufs']:.1f} LUFS")
+    if OMNI_ENABLE:                                    # OmniVoice illaama dub panna kural match aagaadhu -> modhalle sari paarkkum (neram vilanga vendaam)
+        _P("🧠 OmniVoice (அசல் குரல் clone) சரிபார்க்கிறேன்...", 8)
+        if OMNI["model"] is None:
+            OMNI["tried"] = False                      # munnaadi fail aanaalum marubadi try
+        if omni_load() is None and not ALLOW_GENERIC_VOICE:
+            raise RuntimeError("OmniVoice load aagala -> " + str(OMNI.get("status") or REPORT.get("omni_status") or "?")[:230]
+                               + "  (பொது குரல் வராம இருக்க நிறுத்திட்டேன். அப்படியே வேணும்னா ALLOW_GENERIC_VOICE=1)")
     _P(f"Video: {total/60:.1f} நிமிடம். BGM பிரிக்கிறேன்...", 10)
     bgm = step_bgm(video)
     free_gpu()                                         # demucs memory vidudhalai (neelamaana video-ku OmniVoice-ku idam)
