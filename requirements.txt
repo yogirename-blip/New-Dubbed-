@@ -7,5 +7,7 @@ numpy
 scipy
 soundfile
 omnivoice
-transformers
+transformers>=5.4.0
 speechbrain
+soxr
+accelerate
