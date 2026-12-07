@@ -32,7 +32,7 @@ TTS_FALLBACK = "gemini-3.8-flash-lite-tts"
 
 CHUNK_MIN    = 3         # video-va ivlo nimisham thundaa pirichu anuppum
 PROXY_HEIGHT = 480       # Gemini-ku anuppa chinna video (upload vegam)
-MAX_SPEEDUP  = 1.5       # Tamil vari neelamaa irundha max vegappaduthal
+MAX_SPEEDUP  = 1.3       # Tamil vari neelamaa irundha max vegappaduthal
 TTS_WORKERS  = 3         # ore neraththil TTS call (429 vandha 1-aa kuraikkavum)
 BGM_VOLUME   = 0.9
 VOICE_VOLUME = 1.0
@@ -1280,6 +1280,32 @@ Return ONLY JSON:
 Every id exactly once. Only list characters that appear in this clip in "characters"."""
 
 
+SUB_PREFER = os.environ.get("SUB_PREFER", "ta").lower()          # ta -> Tamil subtitle irundhaa adhaiye script-aa edukkum (mozhi peyarkka thevai illa); en -> English
+SUB_TA_POLISH = os.environ.get("SUB_TA_POLISH", "0") != "0"      # 1 -> Tamil subtitle-aiyum Gemini-ya pechu nadaikku maatha vechchu
+
+SUB_TA_PROMPT = """You are a dubbing director for Tamil movies and web series. Watch and listen to this video clip.
+
+Below are the Tamil subtitle lines of this clip (they ARE the dubbing script) with exact timing, sometimes with the English meaning ("en") for context.
+Do NOT rewrite, add, remove, merge, split or retime any line. For EVERY id decide only: who speaks it (use the video: who is on screen, who is
+talking, and the voices), the emotion (from face, body, situation AND the voice), who it is said to, and a very short scene note.
+
+Speakers: use stable IDs like C1, C2, C3. The same person must ALWAYS get the same ID.
+{roster}
+
+SUBTITLES (id, sec, ta, en):
+{items}
+
+Return ONLY JSON:
+{{
+ "characters": [ {{"id":"C1","gender":"male|female","age":"child|young|adult|elder","pitch":"low|mid|high",
+                   "tone":"short English description of voice/personality",
+                   "look":"short English note: face/hair/clothes/role so the same person is recognised in later clips","is_new":true}} ],
+ "lines": [ {{"id":0,"speaker":"C1","to":"who they are talking to, e.g. 'C2 (friend)'","scene":"very short English note",
+              "emotion":"neutral|angry|sad|happy|scared|whisper|shout|calm"}} ]
+}}
+Every id exactly once. Only list characters that appear in this clip in "characters"."""
+
+
 def _clean_sub_text(t):
     t = re.sub(r"\{\\[^}]*\}", "", t)                       # ASS {\an8}
     t = re.sub(r"<[^>]+>", "", t).replace("\\N", "\n").replace("\\n", "\n")
@@ -1350,20 +1376,25 @@ def _english_ratio(texts):
     return (sum(t in _EN_WORDS for t in toks) / len(toks)) if len(toks) >= 8 else 0.0
 
 
+def _tamil_ratio(texts):
+    t = "".join(texts)
+    letters = [c for c in t if c.isalpha()]
+    return (sum(1 for c in letters if "\u0B80" <= c <= "\u0BFF") / len(letters)) if letters else 0.0
+
+
 def find_input_subs(video):
-    """Pala subtitle track irundhaalum SARIYAANA English dialogue track-a thervu seyyum (unmaiyaana English content + adhiga dialogue varigal).
-    -> [{start,end,text}] (illaina [])."""
+    """Pala subtitle track irundhaalum EDHU Tamil / EDHU English-nu ULLE padichu kandupidikkum (label thappaa irundhaalum).
+    -> {"ta": (label, items) | None, "en": (label, items) | None}"""
+    out = {"ta": None, "en": None}
     try:
-        tracks = []                                           # (label, items, english_ratio, bonus)
+        tracks = []                                           # (label, items, bonus)
         side = [f for f in glob.glob(os.path.join(os.path.dirname(os.path.abspath(video)), "*.srt")) if "dubbed" not in os.path.basename(f)]
         for f_ in sorted(side):
-            it = parse_srt_text(open(f_, encoding="utf-8", errors="ignore").read())
-            tracks.append((f"file {os.path.basename(f_)}", it, _english_ratio([x["text"] for x in it]), 3))
+            tracks.append((f"file {os.path.basename(f_)}", parse_srt_text(open(f_, encoding="utf-8", errors="ignore").read()), 3))
         r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
                             "stream=index,codec_name:stream_tags=language,title", "-of", "json", video], capture_output=True, text=True)
-        streams = json.loads(r.stdout or "{}").get("streams", [])
         want = os.environ.get("SUB_STREAM", "").strip()
-        for st_ in streams:
+        for st_ in json.loads(r.stdout or "{}").get("streams", []):
             if st_.get("codec_name") not in _TEXT_SUB:
                 continue
             tg = {k.lower(): str(v).lower() for k, v in (st_.get("tags") or {}).items()}
@@ -1371,35 +1402,37 @@ def find_input_subs(video):
             idx = st_["index"]
             if want and str(idx) != want:
                 continue
-            if not want and (lang in ("tam", "ta") or "tamil" in title):
-                continue                                      # nam munnaadi podda Tamil track-a edukkaadhu
             tmp = os.path.join(WORK, f"input_subs_{idx}.srt")
             rr = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", video, "-map", f"0:{idx}", "-f", "srt", tmp], capture_output=True)
             if rr.returncode != 0 or not os.path.exists(tmp):
                 continue
             it = parse_srt_text(open(tmp, encoding="utf-8", errors="ignore").read())
-            bonus = 2 if (lang in ("eng", "en") or "english" in title) else 0
+            bonus = 2 if (lang in ("eng", "en", "tam", "ta") or "english" in title or "tamil" in title) else 0
             if re.search(r"sign|song|forced|karaoke|lyric|commentary", title):
                 bonus -= 5                                    # 'Signs & Songs' / forced track = dialogue illa
-            tracks.append((f"#{idx} {lang or '-'} '{title}'", it, _english_ratio([x["text"] for x in it]), bonus))
-        good = []
-        for lab, it, er, bonus in tracks:
-            print(f"  subtitle track {lab}: {len(it)} varigal, English ratio {er:.2f}")
-            if len(it) >= 3 and er >= 0.22:                  # UNMAIYAANA English content (label thappaa irundhaalum)
-                good.append((bonus * 100 + len(it), lab, it))
-        if not good:
-            return []
-        good.sort(key=lambda g: -g[0])
-        _, lab, it = good[0]
-        print(f"  ✅ thervu seyyappatta subtitle: {lab} ({len(it)} varigal)")
-        REPORT["sub_track"] = lab
-        return it
+            tracks.append((f"#{idx} {lang or '-'} '{title}'", it, bonus))
+        best = {"ta": [], "en": []}
+        for lab, it, bonus in tracks:
+            texts = [x["text"] for x in it]
+            tr, er = _tamil_ratio(texts), _english_ratio(texts)
+            print(f"  subtitle track {lab}: {len(it)} varigal, Tamil {tr:.2f}, English {er:.2f}")
+            if len(it) < 3:
+                continue
+            if tr >= 0.5:
+                best["ta"].append((bonus * 100 + len(it), lab, it))
+            elif er >= 0.22:                                  # UNMAIYAANA English content
+                best["en"].append((bonus * 100 + len(it), lab, it))
+        for k in ("ta", "en"):
+            if best[k]:
+                _, lab, it = sorted(best[k], key=lambda g: -g[0])[0]
+                out[k] = (lab, it)
+                print(f"  ✅ {k.upper()} subtitle: {lab} ({len(it)} varigal)")
     except Exception as e:  # noqa
         print("  subtitle read fail:", str(e)[:120])
-        return []
+    return out
 
 
-def _run_sub_clip_once(clip, off, chars, items):
+def _run_sub_clip_once(clip, off, chars, items, lang="en"):
     f = upload_wait(clip)
     roster = ""
     if chars:
@@ -1409,9 +1442,12 @@ def _run_sub_clip_once(clip, off, chars, items):
     rows = []
     for i, it in enumerate(items):
         sec = it["end"] - it["start"]
-        rows.append({"id": i, "sec": round(sec, 1), "max_chars": max(6, int(sec * 11)), "en": it["text"],
-                     "prev": items[i - 1]["text"] if i else "", "next": items[i + 1]["text"] if i + 1 < len(items) else ""})
-    prompt = SUB_SCRIPT_PROMPT.format(roster=roster, items=json.dumps(rows, ensure_ascii=False))
+        if lang == "ta":
+            rows.append({"id": i, "sec": round(sec, 1), "ta": it["text"], "en": it.get("en", "")})
+        else:
+            rows.append({"id": i, "sec": round(sec, 1), "max_chars": max(6, int(sec * 11)), "en": it["text"],
+                         "prev": items[i - 1]["text"] if i else "", "next": items[i + 1]["text"] if i + 1 < len(items) else ""})
+    prompt = (SUB_TA_PROMPT if lang == "ta" else SUB_SCRIPT_PROMPT).format(roster=roster, items=json.dumps(rows, ensure_ascii=False))
     resp = gen([f, prompt], types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5), what="script")
     try:
         client.files.delete(name=f.name)
@@ -1430,16 +1466,16 @@ def _run_sub_clip_once(clip, off, chars, items):
     return got
 
 
-def run_sub_clip(clip, off, chars, items):
+def run_sub_clip(clip, off, chars, items, lang="en"):
     for _ in range(max(1, len(KEYS)) * 2):
         try:
-            return _run_sub_clip_once(clip, off, chars, items)
+            return _run_sub_clip_once(clip, off, chars, items, lang)
         except KeyRotated:
             continue
     raise RuntimeError("ellaa Gemini key-um quota theernthuchu")
 
 
-def script_from_subs(video, subs):
+def script_from_subs(video, subs, lang="en", en_items=None):
     """English subtitle (text + neram sari) + video -> ORE Gemini call-la speaker / emotion / Tamil."""
     proxy = make_proxy(video)
     total = duration(proxy)
@@ -1450,6 +1486,11 @@ def script_from_subs(video, subs):
         off = i * step
         check_cancel()
         items = [dict(it, start=it["start"] - off, end=it["end"] - off) for it in subs if off <= it["start"] < off + step]
+        if lang == "ta" and en_items:                         # English track-um irundhaa scene purinjukka (emotion / yaarukku) udhavum
+            for it in items:
+                ov = max(en_items, key=lambda e: min(e["end"], it["end"] + off) - max(e["start"], it["start"] + off))
+                if min(ov["end"], it["end"] + off) - max(ov["start"], it["start"] + off) > 0.2:
+                    it["en"] = ov["text"]
         if not items:
             continue
         _P(f"📝 Subtitle-ல இருந்து script (பகுதி {i + 1}/{n})", 30 + 20 * i / n)
@@ -1459,8 +1500,9 @@ def script_from_subs(video, subs):
         for attempt in range(3):
             check_cancel()
             try:
-                got = run_sub_clip(clip, off, chars, items)
-                missing = [k for k in range(len(items)) if not str(got.get(k, {}).get("tamil", "")).strip()]
+                got = run_sub_clip(clip, off, chars, items, lang)
+                key_ = "speaker" if lang == "ta" else "tamil"
+                missing = [k for k in range(len(items)) if not str(got.get(k, {}).get(key_, "")).strip()]
                 if not missing:
                     break
                 print(f"  chunk {i + 1}: {len(missing)} varigal Tamil illa (try {attempt + 1}/3)")
@@ -1469,9 +1511,9 @@ def script_from_subs(video, subs):
                 time.sleep(5)
         for k, it in enumerate(items):
             g = got.get(k) or {}
-            tamil = str(g.get("tamil", "")).strip()
+            tamil = it["text"] if lang == "ta" else str(g.get("tamil", "")).strip()
             lines.append({"start": round(it["start"] + off, 2), "end": round(it["end"] + off, 2),
-                          "speaker": str(g.get("speaker", "C1")), "original": "", "english": it["text"],
+                          "speaker": str(g.get("speaker", "C1")), "original": "", "english": it.get("en", "") if lang == "ta" else it["text"],
                           "tamil": tamil, "to": g.get("to", ""), "scene": g.get("scene", ""),
                           "emotion": g.get("emotion", "neutral") or "neutral"})
     lines.sort(key=lambda x: x["start"])
@@ -1485,7 +1527,14 @@ def script_from_subs(video, subs):
             print("  snap fail:", str(e)[:150])
     for sp in {l["speaker"] for l in lines}:
         chars.setdefault(sp, {"id": sp, "gender": "male", "age": "adult", "pitch": "mid", "tone": "neutral"})
-    if SUB_POLISH:                                           # subtitle-la irundhu vandha Tamil 'padikkura' maadhiri irukkum -> muzhu polish
+    if lang == "ta" and not SUB_TA_POLISH:                   # Tamil subtitle = asal script; mozhi peyarkka / polish thevai illa
+        for ln in lines:
+            ln["tamil"] = colloquial(ln["tamil"])
+        out = {"characters": chars, "lines": lines, "tamil_done": True, "sub_source": True}
+        json.dump(out, open(os.path.join(WORK, "script.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+        print(f"  {len(lines)} varigal (Tamil subtitle-la irundhu), {len(chars)} characters")
+        return out
+    if SUB_POLISH or lang == "ta":                           # subtitle-la irundhu vandha Tamil 'padikkura' maadhiri irukkum -> muzhu polish
         _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
         polish(lines, chars)
     for ln in lines:
@@ -1548,12 +1597,21 @@ def step_script(video):
         return cached
 
     if SUB_FIRST:
-        subs_ = find_input_subs(video)
-        if subs_:
-            print(f"[2] English subtitle kidaichuthu ({len(subs_)} varigal) -> adhai script-aa edukkurom (transcribe thevai illa)")
+        found = find_input_subs(video)
+        pick = None
+        if SUB_PREFER == "ta" and found["ta"]:
+            pick = ("ta", found["ta"], found["en"][1] if found["en"] else None)
+        elif found["en"]:
+            pick = ("en", found["en"], None)
+        elif found["ta"]:
+            pick = ("ta", found["ta"], None)
+        if pick:
+            lg, (lab, subs_), en_it = pick
+            print(f"[2] {'Tamil' if lg == 'ta' else 'English'} subtitle kidaichuthu ({len(subs_)} varigal) -> adhai script-aa edukkurom")
             REPORT["sub_source"] = len(subs_)
+            REPORT["sub_track"] = f"{'Tamil' if lg == 'ta' else 'English'} {lab}"
             try:
-                return script_from_subs(video, subs_)
+                return script_from_subs(video, subs_, lg, en_it)
             except Cancelled:
                 raise
             except Exception as e:  # noqa
@@ -1808,6 +1866,41 @@ def trim_silence(x, thr=0.01, pad=int(0.04 * SR)):
     if len(idx) == 0:
         return x
     return x[max(0, idx[0] - pad): min(len(x), idx[-1] + pad)]
+
+
+
+def squeeze_pauses(x, max_pause=0.35):
+    """Variyin NADUVULA 0.35s-ku mela nirkkura kaalai idaiveli (model 'nirutthi nirutthi pesura' artefact) -> 0.35s aakkum."""
+    W = int(0.01 * SR)
+    n = len(x) // W
+    if n < 20:
+        return x
+    rms = np.sqrt((x[: n * W].reshape(n, W) ** 2).mean(axis=1))
+    mx = float(rms.max())
+    if mx < 1e-4:
+        return x
+    act = rms > max(0.003, 0.02 * mx)
+    idx = np.where(act)[0]
+    first, last = int(idx[0]), int(idx[-1])
+    keep = np.ones(n, dtype=bool)
+    half = int(max_pause * 100 / 2)
+    i, cut = first, 0
+    while i <= last:
+        if act[i]:
+            i += 1
+            continue
+        j = i
+        while j <= last and not act[j]:
+            j += 1
+        if (j - i) * 0.01 > max_pause:
+            keep[i + half: j - half] = False
+            cut += 1
+        i = j
+    if not cut:
+        return x
+    STATS["pauses_fixed"] = STATS.get("pauses_fixed", 0) + cut
+    parts = [x[k * W:(k + 1) * W] for k in range(n) if keep[k]]
+    return np.concatenate(parts + [x[n * W:]]).astype(np.float32)
 
 
 def drop_tail_burst(x):
@@ -2079,7 +2172,7 @@ OMNI_EMO_REF = os.environ.get("OMNI_EMO_REF", "0") == "1"       # 1 -> emotion-w
 _ALLOW_FALLBACK = {"v": False}                                   # kadaisi marubadi round-la mattum vera engine-a anumadhikkum (line vittu pogaama irukka)
 KEEP_NONVERBAL = os.environ.get("KEEP_NONVERBAL", "1") != "0"    # 1 -> dub illaadha chinna sathangal (moochu, munangal, kathal <=0.7s) asal-a serkkum
 STRICT_VOICE = os.environ.get("STRICT_VOICE", "1") != "0"        # 1 -> OmniVoice fail aanaalum Gemini/edge-ku maaraadhu (oru character = oru kural); marubadi try pannum
-OMNI_FIT = os.environ.get("OMNI_FIT", "1") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
+OMNI_FIT = os.environ.get("OMNI_FIT", "0") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
 NLLB_FALLBACK = os.environ.get("NLLB_FALLBACK", "1") != "0"   # 1 -> Gemini mozhipeyarkka mudiyaadha varigalai offline NLLB-200 mozhipeyarkkum
 EDGE_REF_TEXT = "வணக்கம், நான் உங்க கூட கொஞ்சம் பேசணும். இன்னைக்கு என்ன நடந்துச்சுன்னு சொல்லுங்க, நான் கேக்குறேன்."
@@ -2164,6 +2257,9 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
             except Exception as e:  # noqa
                 print(f"  ref stats {cid} fail: {str(e)[:100]}")
         print("  reference pitch (Hz):", {c: (round(v["f0"]) if v.get("f0") else None) for c, v in OMNI["ref_stats"].items()})
+    KNN["sets"], KNN["cent"] = {}, {}
+    if KNN_VC and mask is not None:
+        knn_prepare(chars, lines, mask, voc)
     OMNI["refs_emo"] = {}                                    # (character, emotion) -> andha uNarchiyil pesina asal clip
     if mask is not None and (OMNI_EMO_REF or OMNI_STYLE_REF):   # emotion-wise clip; STYLE_REF-la base kural-oda othukkaadha clip reject aagum
         for cid in chars:
@@ -2203,6 +2299,130 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
           f"{len(OMNI['refs']) - n_orig} edge-tts reference)")
 
 
+
+# ------------------- kNN-VC: asal nadigar kural-ukku mari (free, MIT) -------------------
+KNN_VC = os.environ.get("KNN_VC", "1") != "0"                       # OmniVoice kural-ai asal nadigar kural-ukku maatrum (torch.hub: bshall/knn-vc)
+KNN_MIN_SEC = float(os.environ.get("KNN_MIN_SEC", "20"))           # character-oda suththamaana asal pechu idhukkum kammi na kNN-VC use pannaadhu
+KNN_MAX_SEC = float(os.environ.get("KNN_MAX_SEC", "150"))          # matching set max neram
+KNN_TOPK = int(os.environ.get("KNN_TOPK", "4"))
+KNN_MIN_GAIN = float(os.environ.get("KNN_MIN_GAIN", "0.04"))        # speaker similarity idhukku mela munnera na mattum maatrum
+KNN = {"model": None, "tried": False, "sets": {}, "cent": {}}
+
+
+def knn_load():
+    if KNN["tried"]:
+        return KNN["model"]
+    KNN["tried"] = True
+    if not KNN_VC:
+        return None
+    try:
+        import torch
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        KNN["model"] = torch.hub.load("bshall/knn-vc", "knn_vc", prematched=True, trust_repo=True, pretrained=True, device=dev)
+        print("  kNN-VC (voice conversion) ready")
+    except Exception as e:  # noqa
+        print("  kNN-VC load fail (OmniVoice kural mattum):", str(e)[:160])
+        KNN["model"] = None
+    return KNN["model"]
+
+
+def knn_prepare(chars, lines, mask, voc):
+    """Ovvoru character-oda suththamaana asal pechu ellaathaiyum serththu 'matching set' (WavLM features) seyyum."""
+    kv = knn_load()
+    if kv is None or mask is None:
+        return
+    for cid in chars:
+        try:
+            others = [o for o in lines if o.get("speaker") != cid]
+            segs, tot = [], 0.0
+            for ln in sorted([l for l in lines if l.get("speaker") == cid], key=lambda l: -(l["end"] - l["start"])):
+                d = ln["end"] - ln["start"]
+                if d < 0.8 or any(o["start"] < ln["end"] and o["end"] > ln["start"] for o in others):
+                    continue
+                a_, b_ = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
+                if b_ <= a_ or float(mask[a_:b_].mean()) < 0.6:
+                    continue
+                segs.append((ln, d))
+                tot += d
+                if tot >= KNN_MAX_SEC:
+                    break
+            if tot < KNN_MIN_SEC:
+                print(f"  kNN-VC {cid}: asal pechu {tot:.0f}s mattum (<{KNN_MIN_SEC:.0f}s) -> OmniVoice kural appadiye")
+                continue
+            paths, embs = [], []
+            for k, (ln, d) in enumerate(segs):
+                x = _cut_voc(voc, ln["start"], ln["start"] + min(d, 12.0))
+                if len(x) < int(0.6 * SR):
+                    continue
+                pth = os.path.join(WORK, f"knn_ref_{cid}_{k}.wav")
+                write_wav(pth, _to16k(x), 16000)
+                paths.append(pth)
+                if len(embs) < 12:
+                    e = spk_embed(x)
+                    if e is not None:
+                        embs.append(e)
+            if not paths:
+                continue
+            KNN["sets"][cid] = kv.get_matching_set(paths)
+            if embs:
+                c = np.mean(embs, axis=0)
+                KNN["cent"][cid] = (c / (np.linalg.norm(c) + 1e-9)).astype(np.float32)
+            print(f"  kNN-VC {cid}: {tot:.0f}s asal pechu ({len(paths)} clips) -> matching set ready")
+        except Exception as e:  # noqa
+            print(f"  kNN-VC {cid} prepare fail:", str(e)[:140])
+
+
+def knn_convert(a, cid):
+    """a (SR) -> asal nadigar kural-la maatriya audio (SR) | None."""
+    kv, ms = KNN["model"], KNN["sets"].get(cid)
+    if kv is None or ms is None:
+        return None
+    import torch
+    from math import gcd
+    from scipy.signal import resample_poly
+    tmp = os.path.join(WORK, f"knn_q_{threading.get_ident()}.wav")
+    write_wav(tmp, _to16k(np.asarray(a, dtype=np.float32)), 16000)
+    with torch.no_grad():
+        try:
+            q = kv.get_features(tmp, vad_trigger_level=0)         # veliyae irukkura silence-a vettaadhey (neram maaraadhu)
+        except TypeError:
+            q = kv.get_features(tmp)
+        out = kv.match(q, ms, topk=KNN_TOPK)
+    y16 = out.detach().cpu().numpy().astype(np.float32).reshape(-1)
+    g = gcd(16000, SR)
+    y = resample_poly(y16, SR // g, 16000 // g).astype(np.float32)
+    pk = float(np.abs(y).max())
+    if pk > 1.0:
+        y = y / pk
+    return y
+
+
+def knn_pick(a, cid, text, lang):
+    """kNN-VC maatriya kural nallaa irundhaa (asal kural-oda adhiga othukkudhu + purigiradhu) adhai tharum; illa na original."""
+    cent = KNN["cent"].get(cid)
+    if KNN["model"] is None or cid not in KNN["sets"] or cent is None:
+        return a
+    STATS["knn_total"] = STATS.get("knn_total", 0) + 1
+    try:
+        conv = knn_convert(a, cid)
+        if conv is None or len(conv) < int(0.2 * SR):
+            return a
+        e0, e1 = spk_embed(a), spk_embed(conv)
+        if e0 is None or e1 is None:
+            return a
+        s0, s1 = float(np.dot(e0, cent)), float(np.dot(e1, cent))
+        if s1 < s0 + KNN_MIN_GAIN:
+            return a
+        if not asr_ok(conv, text, lang):                          # kural maatrina pin pechu purila na vendaam
+            return a
+        STATS["knn_used"] = STATS.get("knn_used", 0) + 1
+        STATS.setdefault("knn_gain", []).append(s1 - s0)
+        return conv
+    except Exception as e:  # noqa
+        print("  kNN-VC convert fail:", str(e)[:120])
+        return a
+
+
 def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=False):
     m = OMNI["model"]
     ref = OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
@@ -2237,7 +2457,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
             a = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
             if len(a) < int(0.2 * SR):
                 continue
-            a = trim_silence(a)
+            a = squeeze_pauses(trim_silence(a))
             try:
                 score, semi, ok = voice_check(a, cid, emotion)
             except Exception as e:  # noqa
@@ -2261,6 +2481,9 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
         shift = float(np.clip(-semi + (1.0 if emotion in ("shout", "angry", "scared", "happy") and semi > 0 else 0.0), -7.0, 7.0))
         a = pitch_shift_np(a, shift)
         STATS["pitch_fixed"] = STATS.get("pitch_fixed", 0) + 1
+    if KNN["sets"] and not bare:
+        with _omni_lock:
+            a = knn_pick(a, cid, text, lang)
     return a
 
 
@@ -2275,7 +2498,7 @@ VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kura
 VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "6"))
 VOICE_BEST_OF  = int(os.environ.get("VOICE_BEST_OF", "3"))           # ovvoru varikkum 3 seed uruvaakki asal kural-oda adhigam othukkura (speaker similarity) thervu
 VOICE_GOOD_SIM = float(os.environ.get("VOICE_GOOD_SIM", "0.68"))     # idhukku mela sim irundhaa udane edukkum
-REF_LONG_SEC   = float(os.environ.get("REF_LONG_SEC", "8.0"))        # reference kuraindhapatcham idhu varai (neelamaana clean reference = nalla clone)
+REF_LONG_SEC   = float(os.environ.get("REF_LONG_SEC", "6.0"))        # reference kuraindhapatcham idhu varai (neelamaana clean reference = nalla clone)
 _LAST = {"sim": None}             # oru varikku max seed try
 VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "1") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
 REF_TARGET_SEC = float(os.environ.get("REF_TARGET_SEC", "5.0"))      # reference clip kuraindhapatcham evvalavu neram irukkanum (kuttu varigalai serththu)
@@ -2463,6 +2686,8 @@ def pick_reference(cid, lines, mask, voc):
             for c in sorted([c for c in singles if c is not best], key=lambda c: -c[2]):
                 if tot >= REF_LONG_SEC or len(parts) >= 4:
                     break
+                if tot + 0.2 + len(c[0]) / SR > 10.0:                  # OmniVoice: 3-10s reference nalladhu (neelam = clone kedum)
+                    continue
                 ce = spk_embed(c[0])
                 if be is not None and ce is not None and float(np.dot(be, ce)) < 0.6:
                     continue                                         # vera kural-pola irukku -> serkkaadhu
@@ -2589,7 +2814,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
-    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, sims={}, lines_total=len(lines))
+    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, pauses_fixed=0, knn_used=0, knn_total=0, knn_gain=[], sims={}, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -3524,7 +3749,11 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
         if REPORT.get("sub_source"):
-            rep_.append(f"English subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள், track {REPORT.get('sub_track', '?')})")
+            rep_.append(f"Subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள், {REPORT.get('sub_track', '?')})")
+        if STATS.get("knn_total"):
+            rep_.append(f"அசல் குரல் மாற்றி (kNN-VC): {STATS.get('knn_used', 0)}/{STATS['knn_total']} வரிகள்")
+        if STATS.get("pauses_fixed"):
+            rep_.append(f"{STATS['pauses_fixed']} நடு இடைவெளி சரி")
         if STATS.get("sims"):
             rep_.append("குரல் ஒற்றுமை: " + ", ".join(f"{c} {float(np.mean(v)):.2f}" for c, v in STATS["sims"].items()))
         if REPORT.get("verify"):
