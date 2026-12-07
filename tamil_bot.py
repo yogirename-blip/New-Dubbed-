@@ -15,7 +15,7 @@ Optional: TELEGRAM_ALLOWED = unga Telegram user id (comma-vil pirichu)
 
 Run:  !python New-Dubbed-/tamil_bot.py
 """
-import os, sys, asyncio, shutil, time, traceback, subprocess, json, signal, threading, itertools
+import os, sys, asyncio, shutil, time, traceback, subprocess, json, signal, threading, itertools, concurrent.futures
 from datetime import datetime
 
 try:
@@ -108,6 +108,10 @@ class Job:
         self.status = None                   # progress message
         self.multi = True                    # Silent + reference: ovvoru character-kum thani kural (False = ellarukkum ore kural)
         self.ref = None                      # Silent video: user anuppina reference voice file path (illaina auto voice)
+        self.bgm_mode = "auto"               # Silent video: "auto" = காட்சிக்கு ஏத்த BGM | "none" = BGM வேண்டாம் (அசல் வீடியோ இசை இருக்கும்)
+        self.bgm_level = "mid"               # low | mid | high
+        self.each = False                    # Silent video: ஒவ்வொரு character-க்கும் user-கிட்ட குரல் கேட்கணுமா
+        self.char_files = []                 # character குரல் files (job முடிஞ்சதும் அழிக்க)
         self.msg, self.pct, self.shown = "வரிசையில் காத்திருக்கு...", 0, None
         self.t0 = time.time()
 
@@ -345,12 +349,13 @@ async def on_small(event):
 WAIT_REF = {}      # user_id -> (panel_id, time)  Reference voice-kaaga kaathirukkum
 REF_TTL = 600      # 10 nimisham mattum kaathirukkum (appuram vera video-va reference-aa edukkaadhu)
 REF_ASK_TEXT = ("🔇 Silent video (audio இல்லாத வீடியோ)\n\n"
-                "🎤 Reference voice கொடுக்கிறீங்களா?\n\n"
-                "• ஆமா -> உங்க voice message / audio / video அனுப்புங்க. அந்த குரல்ல (video-ன்னா குரல் மட்டும் எடுத்து) எல்லா வசனமும் பேசும் "
-                "(GPU வேணும்)\n"
-                "• இல்ல -> bot தானா ஒவ்வொரு character-க்கும் தனி குரல் எடுத்துக்கும்\n"
-                "• ✅ தனி குரல் ON -> உங்க குரல் அதிகம் பேசுற character-க்கு, மத்தவங்களுக்கு வேற வேற குரல்; OFF -> எல்லாருக்கும் உங்க குரலே\n\n"
-                "🎵 BGM: காட்சிக்கு ஏத்த மாதிரி (காதல் / திகில் / ஆக்ஷன் / சோகம்...) தானா மாறும்.")
+                "🎵 BGM:\n"
+                "• BGM வேணும் -> காட்சிக்கு ஏத்த (காதல் / திகில் / ஆக்ஷன் / சோகம்...) BGM தானா சேர்க்கும்\n"
+                "• BGM வேண்டாம் -> bot எந்த BGM-உம் சேர்க்காது. உங்க வீடியோவுல ஏற்கனவே இருக்கிற இசை (த்ரில்லிங் மியூசிக் உட்பட) அப்படியே இருக்கும்; அதுக்கு மேல குரல் மட்டும் வரும்\n\n"
+                "🎤 குரல்:\n"
+                "• Auto -> ஒவ்வொரு character-க்கும் bot தானா தனி குரல்\n"
+                "• ஒரே குரல் -> உங்க voice message / audio அனுப்புங்க; அதே குரல்ல பேசும் (GPU வேணும்)\n"
+                "• Character-wise -> characters பிரிச்சதும் ஒவ்வொருத்தருக்கும் 'என்ன குரல் வேணும்?'னு கேட்கும். உங்க voice message அனுப்பலாம் அல்லது Auto தேர்ந்தெடுக்கலாம் (GPU வேணும்)")
 REF_WAIT_TEXT = ("🎤 இப்போ Reference voice அனுப்புங்க:\n"
                  "• voice message, audio file, அல்லது video (video-ன்னா குரல் மட்டும் எடுத்துக்குவேன்)\n"
                  "• 5-30 நொடி, ஒரே ஆள் தெளிவா பேசணும் (BGM / சத்தம் குறைவா இருந்தா நல்லது)\n\n"
@@ -358,11 +363,21 @@ REF_WAIT_TEXT = ("🎤 இப்போ Reference voice அனுப்புங�
 
 
 def ref_ask_buttons(pid, pd):
-    on = pd.get("multi", True)
-    return [[Button.inline("🎤 ஆமா, Reference voice தரேன்", data=f"rf:{pid}:yes".encode())],
-            [Button.inline("🤖 இல்ல, Auto voice போதும்", data=f"rf:{pid}:no".encode())],
-            [Button.inline(("✅ " if on else "⬜ ") + "ஒவ்வொரு character-க்கும் தனி குரல்", data=f"rf:{pid}:multi".encode())],
-            [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]]
+    def t(on):
+        return "✅ " if on else "⬜ "
+
+    def b(label, data):
+        return Button.inline(label, data=f"rf:{pid}:{data}".encode())
+    bgm, lvl, vm = pd.get("bgm", True), pd.get("bgm_level", "mid"), pd.get("vmode", "auto")
+    rows = [[b(t(bgm) + "🎵 BGM வேணும்", "bgm1"), b(t(not bgm) + "🔕 BGM வேண்டாம்", "bgm0")],
+            [b(t(lvl == "low") + "🔈 குறைவு", "lvl_low"), b(t(lvl == "mid") + "🔉 நடு", "lvl_mid"), b(t(lvl == "high") + "🔊 அதிகம்", "lvl_high")],
+            [b(t(vm == "auto") + "🤖 Auto குரல்", "v_auto")],
+            [b(t(vm == "one") + "🎤 ஒரே குரல் (என் voice)", "v_one")],
+            [b(t(vm == "each") + "🎭 Character-wise குரல் (கேட்டு தேர்வு)", "v_each")]]
+    if vm == "one":
+        rows.append([b(("✅ " if pd.get("multi", True) else "⬜ ") + "மத்த characters-க்கு தனி குரல்", "multi")])
+    rows.append([b("🚀 தொடங்கு", "go"), b("⬅️ திரும்ப", "back")])
+    return rows
 
 
 async def launch_job(pd, pid, silent, ref_path=None, cb=None):
@@ -379,12 +394,16 @@ async def launch_job(pd, pid, silent, ref_path=None, cb=None):
     job = Job(ev, fmt, send, langs, "silent" if silent else "dub")
     job.ref = ref_path
     job.multi = bool(pd.get("multi", True))
+    job.bgm_mode = "auto" if pd.get("bgm", True) else "none"
+    job.bgm_level = pd.get("bgm_level", "mid")
+    job.each = bool(silent and not ref_path and pd.get("vmode") == "each")
     JOBS[job.id] = job
     pos = queue.qsize() + (1 if ACTIVE["job"] else 0) + 1
     if silent:
         vtxt = (("🎤 Reference குரல் + மற்றவங்களுக்கு தனி குரல்" if job.multi else "🎤 Reference குரல் (எல்லாருக்கும் ஒண்ணு)")
-                if ref_path else "🤖 Auto குரல் (ஒவ்வொருத்தருக்கும் தனி குரல்)")
-        job.msg = f"வரிசை எண்: {pos}\n🔇 Silent video: Subtitle → {vtxt} + காட்சிக்கு ஏத்த BGM 🎵\nFormat: {fmt.upper()}"
+                if ref_path else ("🎭 Character-wise குரல் (உங்ககிட்ட கேட்கும்)" if job.each else "🤖 Auto குரல் (ஒவ்வொருத்தருக்கும் தனி குரல்)"))
+        btxt = "காட்சிக்கு ஏத்த BGM 🎵" if job.bgm_mode == "auto" else "BGM இல்ல 🔕 (அசல் வீடியோ இசை அப்படியே)"
+        job.msg = f"வரிசை எண்: {pos}\n🔇 Silent video: Subtitle → {vtxt} + {btxt}\nFormat: {fmt.upper()}"
     else:
         job.msg = f"வரிசை எண்: {pos}\n" + describe(fmt, send, langs)
     job.status = pd["panel"]
@@ -438,6 +457,142 @@ async def on_ref_voice(event):
     await st.edit("✅ Reference voice கிடைச்சுது. தொடங்குறேன் 🚀")
     await launch_job(pd, w[0], True, path, None)
     raise events.StopPropagation
+
+
+CHAR_WAIT = {}     # user_id -> {"fut", "cid", "key", "job"}  ஒரு character-க்கு குரல் வர காத்திருக்கு
+CHAR_TTL = 600     # ஒவ்வொரு character-க்கும் 10 நிமிஷம் காத்திருக்கும் (பதில் வரலன்னா Auto)
+_ckeys = itertools.count(1)
+
+
+def _char_card(cid, c, lines, n, total):
+    _mmss = tamil_dub._mmss
+    g = {"male": "ஆண்", "female": "பெண்"}.get(str(c.get("gender", "")).lower(), str(c.get("gender", "?")))
+    age = {"child": "குழந்தை", "young": "இளம்", "adult": "நடுத்தர வயசு", "old": "முதியவர்"}.get(str(c.get("age", "")).lower(), str(c.get("age", "")))
+    mine = [l for l in lines if l.get("speaker") == cid]
+    first = _mmss(mine[0]["start"]) if mine else "-"
+    sample = next((str(l.get("tamil", "")).strip()[:80] for l in mine if str(l.get("tamil", "")).strip()), "")
+    t = f"🎭 Character {n}/{total}: {cid}\n{g} · {age} · {len(mine)} வரிகள் · முதல்ல {first}-ல வருவாங்க\n"
+    if sample:
+        t += f"💬 \"{sample}\"\n"
+    t += "\n🎤 இவங்களுக்கு உங்க voice message (அல்லது audio / video) அனுப்புங்க - 5-30 நொடி தெளிவா பேசணும்.\nஅல்லது கீழ பட்டன் அழுத்துங்க. (⏳ 10 நிமிஷம்)"
+    return t
+
+
+async def ask_char_voices(job, chars, lines):
+    """ஒவ்வொரு character-க்கும் user-கிட்ட குரல் கேட்கும். return {character_id: voice file path | None}"""
+    loop = asyncio.get_running_loop()
+    cnt = {}
+    for l in lines:
+        cnt[l.get("speaker")] = cnt.get(l.get("speaker"), 0) + 1
+    ids = sorted([c for c in chars if cnt.get(c)], key=lambda c: -cnt[c])
+    result, last = {}, None
+    os.makedirs(os.path.join(BASE, "refs"), exist_ok=True)
+    job.msg = "🎭 Character குரல்களுக்காக உங்க பதிலை காத்திருக்கேன்..."
+    await say(job.event, f"🎭 {len(ids)} characters கிடைச்சாங்க. ஒவ்வொருத்தருக்கும் என்ன குரல் வேணும்னு கேட்கிறேன் (அதிகம் பேசுறவங்க முதல்ல).")
+    for n, cid in enumerate(ids, 1):
+        if job.cancel.is_set():
+            raise tamil_dub.Cancelled("cancelled")
+        key = next(_ckeys)
+        fut = loop.create_future()
+        CHAR_WAIT[job.user_id] = {"fut": fut, "cid": cid, "key": key, "job": job}
+        btns = [[Button.inline("🤖 Auto குரல்", data=f"cv:{key}:auto".encode())]]
+        if last:
+            btns.append([Button.inline("🔁 முந்தின குரலே", data=f"cv:{key}:prev".encode())])
+        btns.append([Button.inline("⏭ மீதி எல்லாருக்கும் Auto", data=f"cv:{key}:rest".encode())])
+        card = _char_card(cid, chars.get(cid, {}), lines, n, len(ids))
+        msg = None
+        try:
+            msg = await client.send_message(job.chat_id, card, buttons=btns)
+            kind, path = await asyncio.wait_for(fut, CHAR_TTL)
+        except asyncio.TimeoutError:
+            kind, path = "auto", None
+        finally:
+            if CHAR_WAIT.get(job.user_id, {}).get("key") == key:
+                CHAR_WAIT.pop(job.user_id, None)
+        label = {"voice": "🎤 உங்க குரல்", "prev": "🔁 முந்தின குரல்", "auto": "🤖 Auto குரல்", "rest": "⏭ Auto (மீதி எல்லாருக்கும்)", "cancel": "🛑 ரத்து"}.get(kind, kind)
+        if msg is not None:
+            try:
+                await msg.edit(f"🎭 {cid}: {label} ✅", buttons=None)
+            except Exception:  # noqa
+                pass
+        if kind == "cancel":
+            raise tamil_dub.Cancelled("cancelled")
+        if kind == "voice" and path:
+            result[cid], last = path, path
+        elif kind == "prev" and last:
+            result[cid] = last
+        elif kind == "rest":
+            break
+    job.msg = "🎭 குரல்களை தயார் பண்றேன்..."
+    return result
+
+
+def ask_voices_sync(job, loop, chars, lines):
+    """dub thread-ல இருந்து கூப்பிடுற bridge: bot loop-ல கேள்வி கேட்டு பதிலுக்கு காத்திருக்கும் (cancel செய்தா நிக்கும்)."""
+    fut = asyncio.run_coroutine_threadsafe(ask_char_voices(job, chars, lines), loop)
+    while True:
+        try:
+            return fut.result(timeout=1)
+        except concurrent.futures.TimeoutError:
+            if job.cancel.is_set():
+                fut.cancel()
+                raise tamil_dub.Cancelled("cancelled")
+
+
+def _is_char_msg(e):
+    w = CHAR_WAIT.get(e.sender_id)
+    return bool(w) and not w["fut"].done() and e.file is not None
+
+
+@client.on(events.NewMessage(func=_is_char_msg))
+async def on_char_voice(event):
+    """Character-wise குரல் கேட்கும்போது வர்ற voice / audio / video-வை அந்த character-க்கு எடுக்கும்."""
+    if ALLOWED and event.sender_id not in ALLOWED:
+        return
+    w = CHAR_WAIT.get(event.sender_id)
+    if not w or w["fut"].done():
+        return
+    m = event.message
+    mt = (getattr(event.file, "mime_type", "") or "").lower()
+    if not (m.voice or m.audio or m.video or m.video_note or mt.startswith(("audio/", "video/"))):
+        await event.reply("🎤 Voice message / audio / video மட்டும் அனுப்புங்க. (Auto வேணும்னா மேல உள்ள பட்டன் அழுத்துங்க)")
+        raise events.StopPropagation
+    if (getattr(event.file, "size", 0) or 0) > 300_000_000:
+        await event.reply("⚠️ File ரொம்ப பெருசு. சின்ன clip (300MB-க்குள்ள) அனுப்புங்க.")
+        raise events.StopPropagation
+    st = await event.reply(f"⬇️ {w['cid']}-க்கான குரலை எடுக்குறேன்...")
+    try:
+        path = await event.download_media(file=os.path.join(BASE, "refs", f"{event.sender_id}_c{w['key']}"))
+    except Exception as e:  # noqa
+        await st.edit(f"❌ குரல் எடுக்க முடியல: {str(e)[:150]}\nமறுபடி அனுப்புங்க.")
+        raise events.StopPropagation
+    if not path:
+        await st.edit("❌ குரல் எடுக்க முடியல. மறுபடி அனுப்புங்க.")
+        raise events.StopPropagation
+    if w["fut"].done():                                  # இடையில காலாவதி / ரத்து ஆயிடுச்சு
+        try:
+            os.remove(path)
+        except Exception:  # noqa
+            pass
+        raise events.StopPropagation
+    w["job"].char_files.append(path)
+    await st.edit(f"✅ {w['cid']}-க்கான குரல் கிடைச்சுது.")
+    w["fut"].set_result(("voice", path))
+    raise events.StopPropagation
+
+
+@client.on(events.CallbackQuery(pattern=rb"cv:(\d+):(\w+)"))
+async def on_char_btn(event):
+    key, act = int(event.data_match.group(1)), event.data_match.group(2).decode()
+    w = next((x for x in CHAR_WAIT.values() if x["key"] == key), None)
+    if not w or w["fut"].done():
+        await event.answer("இந்த கேள்வி முடிஞ்சிருச்சு.", alert=False)
+        return
+    if event.sender_id != w["job"].user_id and (not ALLOWED or event.sender_id not in ALLOWED):
+        await event.answer("இது உங்க job இல்ல.", alert=True)
+        return
+    await event.answer()
+    w["fut"].set_result((act if act in ("auto", "prev", "rest") else "auto", None))
 
 
 @client.on(events.NewMessage(func=lambda e: e.file is not None))
@@ -518,39 +673,66 @@ async def on_panel(event):
         await event.answer()
         await refresh_panel(pd, pid)
         return
-    # ---- silent: reference voice kelvi ----
-    if kind == "sil":
-        await event.answer()
+    # ---- silent: BGM + குரல் தேர்வு ----
+    async def show_silent():
         try:
             await pd["panel"].edit(REF_ASK_TEXT, buttons=ref_ask_buttons(pid, pd))
         except Exception as e:  # noqa
-            print("ref ask edit fail:", str(e)[:120])
+            if "not modified" not in str(e).lower():
+                print("silent panel edit fail:", str(e)[:120])
+    if kind == "sil":
+        pd.setdefault("bgm", True)
+        pd.setdefault("bgm_level", "mid")
+        pd.setdefault("vmode", "auto")
+        await event.answer()
+        await show_silent()
         return
     if kind == "rf":
+        if arg in ("bgm1", "bgm0"):
+            pd["bgm"] = (arg == "bgm1")
+            await event.answer("BGM வேணும் 🎵" if pd["bgm"] else "BGM வேண்டாம் 🔕 (அசல் இசை இருக்கும்)")
+            await show_silent()
+            return
+        if arg in ("lvl_low", "lvl_mid", "lvl_high"):
+            pd["bgm_level"] = arg.split("_")[1]
+            await event.answer()
+            await show_silent()
+            return
+        if arg in ("v_auto", "v_one", "v_each"):
+            pd["vmode"] = {"v_auto": "auto", "v_one": "one", "v_each": "each"}[arg]
+            await event.answer()
+            await show_silent()
+            return
         if arg == "multi":
             pd["multi"] = not pd.get("multi", True)
             await event.answer()
-            try:
-                await pd["panel"].edit(REF_ASK_TEXT, buttons=ref_ask_buttons(pid, pd))
-            except Exception as e:  # noqa
-                print("ref ask edit fail:", str(e)[:120])
+            await show_silent()
             return
         if arg == "back":
             WAIT_REF.pop(pd["user_id"], None)
             await event.answer()
             await refresh_panel(pd, pid)
             return
-        if arg == "yes":
-            WAIT_REF[pd["user_id"]] = (pid, time.time())
-            await event.answer("Reference voice அனுப்புங்க 🎤")
-            try:
-                await pd["panel"].edit(REF_WAIT_TEXT, buttons=[
-                    [Button.inline("🤖 வேணாம், Auto voice போதும்", data=f"rf:{pid}:no".encode())],
-                    [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]])
-            except Exception as e:  # noqa
-                print("ref wait edit fail:", str(e)[:120])
+        if arg == "back2":                                  # reference காத்திருப்பில இருந்து silent panel-க்கு
+            WAIT_REF.pop(pd["user_id"], None)
+            await event.answer()
+            await show_silent()
             return
-        await launch_job(pd, pid, True, None, event)       # rf:no -> auto voice
+        if arg in ("go", "yes"):
+            if pd.get("vmode") == "one" or arg == "yes":    # ஒரே குரல் -> முதல்ல reference voice வாங்கணும்
+                WAIT_REF[pd["user_id"]] = (pid, time.time())
+                await event.answer("Reference voice அனுப்புங்க 🎤")
+                try:
+                    await pd["panel"].edit(REF_WAIT_TEXT, buttons=[
+                        [Button.inline("🤖 வேணாம், Auto voice போதும்", data=f"rf:{pid}:no".encode())],
+                        [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back2".encode())]])
+                except Exception as e:  # noqa
+                    print("ref wait edit fail:", str(e)[:120])
+                return
+            await launch_job(pd, pid, True, None, event)    # auto / character-wise
+            return
+        pd["vmode"] = "auto"                                # rf:no -> Auto voice
+        await launch_job(pd, pid, True, None, event)
         return
     # ---- go ----
     await launch_job(pd, pid, False, None, event)
@@ -558,6 +740,9 @@ async def on_panel(event):
 
 def cancel_job(job):
     job.cancel.set()                              # dub thread nirkum
+    for w in list(CHAR_WAIT.values()):            # character குரல் கேள்வியில காத்திருந்தா விடுவிக்கும்
+        if w["job"] is job and not w["fut"].done():
+            w["fut"].set_result(("cancel", None))
     if job.task and not job.task.done():
         job.task.cancel()                         # download / upload nirkum
 
@@ -662,7 +847,9 @@ async def worker():
                 job.pct = max(job.pct, pct)
 
             if job.mode == "silent":
-                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel, job.ref, job.multi)
+                ask = (lambda chars, lines: ask_voices_sync(job, loop, chars, lines)) if job.each else None
+                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel, job.ref, job.multi,
+                                              job.bgm_mode, job.bgm_level, ask)
             else:
                 out = await asyncio.to_thread(tamil_dub.dub, src, folder, progress, job.fmt, job.cancel, job.langs)
             if job.cancel.is_set():
@@ -692,9 +879,9 @@ async def worker():
             await render(job, final=f"❌ பிழை: {str(e)[:300]}\n\nஅதே வீடியோவை மறுபடி அனுப்புங்க - முடிஞ்ச வேலை திரும்ப செய்ய வேண்டாம்.")
         finally:
             stop.set()
-            if job.ref:
+            for fp_ in ([job.ref] if job.ref else []) + list(job.char_files):
                 try:
-                    os.remove(job.ref)
+                    os.remove(fp_)
                 except Exception:  # noqa
                     pass
             if not keep_folder:
