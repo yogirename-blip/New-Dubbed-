@@ -106,6 +106,7 @@ class Job:
         self.cancel = threading.Event()      # tamil_dub idhai paarkkum
         self.task = None                     # download / upload asyncio task
         self.status = None                   # progress message
+        self.multi = True                    # Silent + reference: ovvoru character-kum thani kural (False = ellarukkum ore kural)
         self.ref = None                      # Silent video: user anuppina reference voice file path (illaina auto voice)
         self.msg, self.pct, self.shown = "வரிசையில் காத்திருக்கு...", 0, None
         self.t0 = time.time()
@@ -347,12 +348,21 @@ REF_ASK_TEXT = ("🔇 Silent video (audio இல்லாத வீடியோ)
                 "🎤 Reference voice கொடுக்கிறீங்களா?\n\n"
                 "• ஆமா -> உங்க voice message / audio / video அனுப்புங்க. அந்த குரல்ல (video-ன்னா குரல் மட்டும் எடுத்து) எல்லா வசனமும் பேசும் "
                 "(GPU வேணும்)\n"
-                "• இல்ல -> bot தானா ஒரு குரல் எடுத்துக்கும்\n\n"
+                "• இல்ல -> bot தானா ஒவ்வொரு character-க்கும் தனி குரல் எடுத்துக்கும்\n"
+                "• ✅ தனி குரல் ON -> உங்க குரல் அதிகம் பேசுற character-க்கு, மத்தவங்களுக்கு வேற வேற குரல்; OFF -> எல்லாருக்கும் உங்க குரலே\n\n"
                 "🎵 BGM: காட்சிக்கு ஏத்த மாதிரி (காதல் / திகில் / ஆக்ஷன் / சோகம்...) தானா மாறும்.")
 REF_WAIT_TEXT = ("🎤 இப்போ Reference voice அனுப்புங்க:\n"
                  "• voice message, audio file, அல்லது video (video-ன்னா குரல் மட்டும் எடுத்துக்குவேன்)\n"
                  "• 5-30 நொடி, ஒரே ஆள் தெளிவா பேசணும் (BGM / சத்தம் குறைவா இருந்தா நல்லது)\n\n"
                  "⏳ 10 நிமிடத்துக்குள்ள அனுப்புங்க. வேணாம்னா கீழ உள்ள பட்டன் அழுத்துங்க.")
+
+
+def ref_ask_buttons(pid, pd):
+    on = pd.get("multi", True)
+    return [[Button.inline("🎤 ஆமா, Reference voice தரேன்", data=f"rf:{pid}:yes".encode())],
+            [Button.inline("🤖 இல்ல, Auto voice போதும்", data=f"rf:{pid}:no".encode())],
+            [Button.inline(("✅ " if on else "⬜ ") + "ஒவ்வொரு character-க்கும் தனி குரல்", data=f"rf:{pid}:multi".encode())],
+            [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]]
 
 
 async def launch_job(pd, pid, silent, ref_path=None, cb=None):
@@ -368,10 +378,12 @@ async def launch_job(pd, pid, silent, ref_path=None, cb=None):
     ev = pd["event"]
     job = Job(ev, fmt, send, langs, "silent" if silent else "dub")
     job.ref = ref_path
+    job.multi = bool(pd.get("multi", True))
     JOBS[job.id] = job
     pos = queue.qsize() + (1 if ACTIVE["job"] else 0) + 1
     if silent:
-        vtxt = "🎤 Reference குரல்" if ref_path else "🤖 Auto குரல்"
+        vtxt = (("🎤 Reference குரல் + மற்றவங்களுக்கு தனி குரல்" if job.multi else "🎤 Reference குரல் (எல்லாருக்கும் ஒண்ணு)")
+                if ref_path else "🤖 Auto குரல் (ஒவ்வொருத்தருக்கும் தனி குரல்)")
         job.msg = f"வரிசை எண்: {pos}\n🔇 Silent video: Subtitle → {vtxt} + காட்சிக்கு ஏத்த BGM 🎵\nFormat: {fmt.upper()}"
     else:
         job.msg = f"வரிசை எண்: {pos}\n" + describe(fmt, send, langs)
@@ -510,14 +522,19 @@ async def on_panel(event):
     if kind == "sil":
         await event.answer()
         try:
-            await pd["panel"].edit(REF_ASK_TEXT, buttons=[
-                [Button.inline("🎤 ஆமா, Reference voice தரேன்", data=f"rf:{pid}:yes".encode())],
-                [Button.inline("🤖 இல்ல, Auto voice போதும்", data=f"rf:{pid}:no".encode())],
-                [Button.inline("⬅️ திரும்ப", data=f"rf:{pid}:back".encode())]])
+            await pd["panel"].edit(REF_ASK_TEXT, buttons=ref_ask_buttons(pid, pd))
         except Exception as e:  # noqa
             print("ref ask edit fail:", str(e)[:120])
         return
     if kind == "rf":
+        if arg == "multi":
+            pd["multi"] = not pd.get("multi", True)
+            await event.answer()
+            try:
+                await pd["panel"].edit(REF_ASK_TEXT, buttons=ref_ask_buttons(pid, pd))
+            except Exception as e:  # noqa
+                print("ref ask edit fail:", str(e)[:120])
+            return
         if arg == "back":
             WAIT_REF.pop(pd["user_id"], None)
             await event.answer()
@@ -645,7 +662,7 @@ async def worker():
                 job.pct = max(job.pct, pct)
 
             if job.mode == "silent":
-                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel, job.ref)
+                out = await asyncio.to_thread(tamil_dub.dub_silent, src, folder, progress, job.fmt, job.cancel, job.ref, job.multi)
             else:
                 out = await asyncio.to_thread(tamil_dub.dub, src, folder, progress, job.fmt, job.cancel, job.langs)
             if job.cancel.is_set():

@@ -3156,10 +3156,25 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     if VOICE_MODE != "fixed" and omni_load():
         _P("🧠 OmniVoice குரல்களை தயார் பண்றேன்...", p0)
         if SILENT_REF.get("path"):                       # Silent video: user கொடுத்த reference குரல் -> எல்லா வரிக்கும் அதே குரல்
-            OMNI["refs"] = {cid: (SILENT_REF["path"], None) for cid in chars}   # text இல்ல -> OmniVoice தானே கேட்டு எடுக்கும்
-            OMNI["ref_stats"], OMNI["refs_emo"] = {}, {}
-            KNN["sets"], KNN["cent"] = {}, {}
-            print(f"  OmniVoice reference (user கொடுத்தது): {os.path.basename(SILENT_REF['path'])}")
+            if SILENT_REF.get("per_char") and len(chars) > 1:
+                # ஒவ்வொரு character-க்கும் தனி குரல்: எல்லாருக்கும் (gender/age-க்கு ஏத்த) தனி reference, அதிக வரி பேசுறவருக்கு மட்டும் user குரல்
+                omni_prepare_refs(chars, lines, edge_voices, lang)
+                cnt = {}
+                for l_ in lines:
+                    cnt[l_.get("speaker")] = cnt.get(l_.get("speaker"), 0) + 1
+                main = max((c_ for c_ in chars if c_ in cnt), key=lambda c_: cnt[c_], default=None)
+                if main is not None:
+                    OMNI["refs"][main] = (SILENT_REF["path"], None)
+                    OMNI.get("ref_stats", {}).pop(main, None)
+                    OMNI.get("refs_emo", {}).pop(main, None)
+                    for k_ in [k_ for k_ in OMNI.get("refs_emo", {}) if k_[0] == main]:
+                        OMNI["refs_emo"].pop(k_, None)
+                print(f"  ஒவ்வொரு character-க்கும் தனி குரல்; user reference -> {main}")
+            else:
+                OMNI["refs"] = {cid: (SILENT_REF["path"], None) for cid in chars}   # text இல்ல -> OmniVoice தானே கேட்டு எடுக்கும்
+                OMNI["ref_stats"], OMNI["refs_emo"] = {}, {}
+                KNN["sets"], KNN["cent"] = {}, {}
+                print(f"  OmniVoice reference (user கொடுத்தது): {os.path.basename(SILENT_REF['path'])}")
         else:
             omni_prepare_refs(chars, lines, edge_voices, lang)
     todo = [i for i in range(len(lines)) if str(texts[i]).strip()]
@@ -4533,7 +4548,7 @@ SCENE_MIN_SEC = float(os.environ.get("SCENE_MIN_SEC", "8"))       # இதைவ
 SCENE_XFADE   = float(os.environ.get("SCENE_XFADE", "2.0"))       # காட்சி மாறும்போது BGM மெல்ல மாறும் நேரம் (நொடி)
 REF_VOICE_MAX_SEC = float(os.environ.get("REF_VOICE_MAX_SEC", "12"))   # reference-ல இருந்து எடுக்கும் அதிகபட்ச நீளம்
 REF_VOICE_MIN_SEC = float(os.environ.get("REF_VOICE_MIN_SEC", "2.5"))
-SILENT_REF = {"path": None}                                       # Silent video-க்கு user கொடுத்த reference clip (step_tts பார்க்கும்)
+SILENT_REF = {"path": None, "per_char": True}                                       # Silent video-க்கு user கொடுத்த reference clip (step_tts பார்க்கும்)
 
 
 def prepare_ref_voice(src):
@@ -4689,8 +4704,9 @@ def scene_plan(video, total, lines):
     return plan
 
 
-def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice=None):
+def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice=None, per_char=True):
     """Audio / BGM இல்லாத, Tamil subtitle மட்டும் இருக்கிற video -> subtitle-ஐ பேச வச்சு + காட்சிக்கு ஏத்த BGM சேர்த்து audio-வோட video தரும்.
+    per_char=True -> ஒவ்வொரு character-க்கும் தனி குரல் (user reference அதிக வரி பேசுறவருக்கு); False -> எல்லா வரிக்கும் அதே reference குரல்.
     ref_voice = user அனுப்பின voice / audio / video path (OmniVoice-ல அந்த குரல்ல பேசும்; GPU வேணும்).
     ref_voice இல்லன்னா தானா (edge-tts நிலையான குரல்). (Bot-ல 'Silent video' button இதை கூப்பிடும்)"""
     global WORK, OUTPUT_VIDEO, CANCEL, _P, VOICE_MODE, OMNI_ENABLE, _OMNI_ENSURED
@@ -4709,7 +4725,7 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice
     os.makedirs(os.path.join(WORK, "tts"), exist_ok=True)
     old = (VOICE_MODE, OMNI_ENABLE)
     VOICE_MODE, OMNI_ENABLE = "fixed", False                 # reference இல்ல: ஒவ்வொரு character-கும் நிலையான குரல்
-    SILENT_REF["path"] = None
+    SILENT_REF["path"], SILENT_REF["per_char"] = None, bool(per_char)
     used_ref = False
     try:
         REPORT.clear()
@@ -4754,7 +4770,8 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice
         lines, chars = script["lines"], script["characters"]
         ev = assign_edge_voices(chars, "ta")
         if used_ref:
-            progress("🎤 குரல்: நீங்க கொடுத்த reference குரல் (எல்லா வரிக்கும் அதே குரல்)")
+            progress("🎤 குரல்: நீங்க கொடுத்த reference குரல் (முக்கிய character) + மற்றவங்களுக்கு தனி குரல்" if (per_char and len(chars) > 1)
+                     else "🎤 குரல்: நீங்க கொடுத்த reference குரல் (எல்லா வரிக்கும் அதே குரல்)")
         else:
             progress("🎤 குரல்கள்: " + ", ".join(f"{c}={v[0].split('-')[-1].replace('Neural', '')}" for c, v in ev.items()))
         _P(f"{len(lines)} வரிகள், {len(chars)} characters. குரல் உருவாக்குறேன்...", 32)
