@@ -114,3 +114,18 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - Venumna kaiyaala: `SUB_STREAM=<stream index>` env.
 - Subtitle mode-la muzhu "pechu nadai" polish pass thirumba vanthuchu (`SUB_POLISH=1`) - munnaadi adhai skip pannadhaala Tamil 'padikkura' maadhiri irundhuchu.
 - Puthu rule ("ADAPT, DON'T TRANSLATE"): pronoun-a drop, short reactions, particles (டா, டி, ல, தான்), one idea per line, subtitle-voice (muzhu grammar vaakkiyam) varaadhu.
+
+## 🇮🇳 Fix 7: Tamil subtitle irundhaa adhaiye script
+- Input-la **Tamil subtitle track** irundhaa (English kooda irundhaalum) adhaiye script-aa edukkum (`SUB_PREFER=ta` default): mozhi peyarkka thevai illa, asal Tamil text + neram appadiyae. Gemini-ku video anuppi **speaker / emotion / yaarukku** mattum ketkum (Tamil-a maatraadhu) -> romba vegam.
+- English track-um irundhaa adhai "en" context-aa Gemini-ku kodukkum (emotion, scene purinjukka).
+- Track Tamil-aa English-aa-nu **label paarkkaama ullae padichu** kandupidikkum (Tamil letter ratio / English word ratio). Signs & Songs / forced / commentary track avoid.
+- Tamil subtitle-um English-um illaina / `SUB_PREFER=en` -> English subtitle (mozhi peyarthu); rendum illaina Gemini transcribe.
+- Tamil subtitle-a kooda pechu nadaikku maathanum-na `SUB_TA_POLISH=1`.
+- Output-la asal subtitle track-gal (Tamil + English) appadiyae irukkum.
+
+## 🔧 Fix 8: voice cut / pauses + kNN-VC (asal kural)
+- **Kural paadhiyil nirkkum / nirutthi pesum** -> kaaranam: `OMNI_FIT` model-kku *fixed duration* (neelamaana varigalai 1.5x suruukki) kodukkirathu; OmniVoice docs: duration = output length fix -> varthaigal vettapadum. Ippo `OMNI_FIT=0` (default), `MAX_SPEEDUP` 1.3: model iyalba pesum; neelam na text suruukkum, melum thevai na lesaa atempo.
+- **Variyin nadula nirkkura idaiveli** (0.35s mela) -> `squeeze_pauses` 0.35s aakkum.
+- Reference clip max 10s (OmniVoice: 3-10s nalladhu; neelam na clone kedum).
+- **kNN-VC (free, MIT, `bshall/knn-vc`)**: OmniVoice-la uruvaana ovvoru variyaiyum character-oda *ellaa suththamaana asal pechu* (matching set) vaichchu asal nadigar kural-ukku maatrum. Per-line A/B: speaker similarity `KNN_MIN_GAIN`(0.04) mela munnera + Whisper purigiradhu na mattum maatrum, illaina OmniVoice original. Character-ku asal pechu `KNN_MIN_SEC` (20s)-ku kammi na skip. `KNN_VC=0` na off. torch.hub GitHub-la irundhu download (Kaggle internet ON).
+- Telegram report: "அசல் குரல் மாற்றி (kNN-VC): X/Y வரிகள்", "N நடு இடைவெளி சரி".
