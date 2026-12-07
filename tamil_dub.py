@@ -2179,11 +2179,11 @@ STATS = {"tts_failed": 0}
 
 
 # ------------------- OmniVoice (GPU-la local, limit illaadha Tamil TTS) -------------------
-PAUSE_MAX = float(os.environ.get("PAUSE_MAX", "0.18"))            # vari NADUVULA ivlo sec-ku mela nirkkum amaidhi = vettum (munnaadi 0.35)
-OMNI_POS_TEMP = float(os.environ.get("OMNI_POS_TEMP", "1.0"))      # OmniVoice position_temperature (upstream default 5.0 = romba random -> idaiyila nirkkum). 0 = stable, 5 = pazhaya
-OMNI_CLASS_TEMP = float(os.environ.get("OMNI_CLASS_TEMP", "0.0"))
-OMNI_STEPS = int(os.environ.get("OMNI_STEPS", "32"))               # diffusion steps (adhigam = nalla quality, slow)
-TTS_TEXT_CLEAN = os.environ.get("TTS_TEXT_CLEAN", "1") != "0"      # TTS-ku anuppum munnaadi ... , - " pola pause-uruvaakkura kuriyeedugalai suththam seyyum
+PAUSE_MAX = float(os.environ.get("PAUSE_MAX", "0.35"))            # vari NADUVULA ivlo sec-ku mela nirkkum amaidhi = vettum (munnaadi 0.35)
+OMNI_POS_TEMP = float(os.environ.get("OMNI_POS_TEMP", "-1"))      # OmniVoice position_temperature (upstream default 5.0 = romba random -> idaiyila nirkkum). 0 = stable, 5 = pazhaya
+OMNI_CLASS_TEMP = float(os.environ.get("OMNI_CLASS_TEMP", "-1"))
+OMNI_STEPS = int(os.environ.get("OMNI_STEPS", "0"))               # diffusion steps (adhigam = nalla quality, slow)
+TTS_TEXT_CLEAN = os.environ.get("TTS_TEXT_CLEAN", "0") == "1"      # TTS-ku anuppum munnaadi ... , - " pola pause-uruvaakkura kuriyeedugalai suththam seyyum
 OMNI_ENABLE = os.environ.get("OMNIVOICE", "1") != "0"        # 0 -> OmniVoice off
 OMNI_REF = os.environ.get("OMNI_REF", "orig")                # edge = Tamil kural reference (Tamil uchcharippu), orig = asal nadigar kural clone
 OMNI_PACE = os.environ.get("OMNI_PACE", "none")                # edge = Tamil TTS-oda vegam/nadai-ya eduthukkum, speed = OMNI_SPEED, none = model-oda vegam
@@ -2475,8 +2475,14 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
                 torch.manual_seed((sum(ord(ch) for ch in str(cid)) * 7919 + (getattr(_TL, 'bump', 0) + k * 3) * 104729) % 2**31)
             except Exception:  # noqa
                 pass
-            skw = {} if bare or not OMNI.get("samp_ok", True) else dict(
-                num_step=OMNI_STEPS, position_temperature=OMNI_POS_TEMP, class_temperature=OMNI_CLASS_TEMP)
+            skw = {}
+            if not bare and OMNI.get("samp_ok", True):          # default: onnum anuppaadhu (pazhaya behaviour); env-la set pannaa mattum
+                if OMNI_STEPS > 0:
+                    skw["num_step"] = OMNI_STEPS
+                if OMNI_POS_TEMP >= 0:
+                    skw["position_temperature"] = OMNI_POS_TEMP
+                if OMNI_CLASS_TEMP >= 0:
+                    skw["class_temperature"] = OMNI_CLASS_TEMP
             try:
                 out = m.generate(text=text, ref_audio=ref[0], **kw, **skw)
             except TypeError as _te:                         # ilangai version indha options-a ethukkala -> options illaama
@@ -3035,7 +3041,7 @@ def keep_original_where_undubbed(track, lines, audios):
 # ============================ QUALITY MODULE (reliability + original-dub feel) ============================
 ASR_CHECK = os.environ.get("ASR_CHECK", "1") != "0"                  # dub vari-a thirumba Whisper-la ketu text-oda othukkudhaa-nu paarkkum
 ASR_MODEL = os.environ.get("ASR_MODEL", "openai/whisper-small")
-ASR_MODEL_TA = os.environ.get("ASR_MODEL_TA", "vasista22/whisper-tamil-medium")   # Tamil-ku IIT-Madras fine-tuned Whisper (Apache-2.0) - small-a vida romba nalla Tamil ASR
+ASR_MODEL_TA = os.environ.get("ASR_MODEL_TA", "")   # Tamil-ku IIT-Madras fine-tuned Whisper (Apache-2.0) - small-a vida romba nalla Tamil ASR
 ASR_MAX_CER = float(os.environ.get("ASR_MAX_CER", "0.75"))           # idhukku mela 'ulaRal' -> marubadi uruvaakkum
 ASR_RETRIES = int(os.environ.get("ASR_RETRIES", "2"))
 WHISPER_FALLBACK = os.environ.get("WHISPER_FALLBACK", "1") != "0"    # Gemini script fail aanaa Whisper-la mattum
