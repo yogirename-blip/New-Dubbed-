@@ -1869,8 +1869,10 @@ def trim_silence(x, thr=0.01, pad=int(0.04 * SR)):
 
 
 
-def squeeze_pauses(x, max_pause=0.35):
-    """Variyin NADUVULA 0.35s-ku mela nirkkura kaalai idaiveli (model 'nirutthi nirutthi pesura' artefact) -> 0.35s aakkum."""
+def squeeze_pauses(x, max_pause=None):
+    """Variyin NADUVULA PAUSE_MAX-ku mela nirkkura kaalai idaiveli (model 'nirutthi nirutthi pesura' artefact) -> PAUSE_MAX aakkum."""
+    if max_pause is None:
+        max_pause = PAUSE_MAX
     W = int(0.01 * SR)
     n = len(x) // W
     if n < 20:
@@ -2119,6 +2121,21 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     raise RuntimeError(f"edge-tts fail: {str(last)[:100]}")
 
 
+def tts_text_prep(text):
+    """TTS model '...', 'a, b, c', ' - ' kuriyeedugalai 'nillu' (pause)-aa padikkum. Idhai kuraichchu, ore ottaa pesura madhiri aakkum."""
+    if not TTS_TEXT_CLEAN:
+        return text
+    t = str(text)
+    t = re.sub(r"[\"“”‘’*_`~<>\[\]{}()]", "", t)                 # quotes / brackets TTS-la thevai illa
+    t = re.sub(r"\s*(\.{2,}|…)\s*", " ", t)                      # ellipsis = neenda nirutham -> neekku
+    t = re.sub(r"\s*[—–]\s*|\s+-\s+", ", ", t)                   # dash -> chinna comma
+    t = re.sub(r"([!?])[!?]+", r"\1", t)                          # !!, ?! -> orey kuri
+    t = re.sub(r",\s*,+", ",", t)
+    # romba chinna thundu (1-3 ezhuthu) mun irukkum comma-vai neekku: "அட, சரி" madhiri idangalil nirkkaadhu
+    t = re.sub(r"(?<![\u0B80-\u0BFF])([\u0B80-\u0BFF]{1,3}),\s+", r"\1 ", t)
+    return re.sub(r"\s{2,}", " ", t).strip(" ,")
+
+
 def shorten(text, ratio, lang="ta"):
     nm = LANGS[lang]["name"]
     prompt = (f"Shorten this colloquial {nm} dubbing line to about {int(ratio*100)}% of its length. "
@@ -2162,6 +2179,11 @@ STATS = {"tts_failed": 0}
 
 
 # ------------------- OmniVoice (GPU-la local, limit illaadha Tamil TTS) -------------------
+PAUSE_MAX = float(os.environ.get("PAUSE_MAX", "0.18"))            # vari NADUVULA ivlo sec-ku mela nirkkum amaidhi = vettum (munnaadi 0.35)
+OMNI_POS_TEMP = float(os.environ.get("OMNI_POS_TEMP", "1.0"))      # OmniVoice position_temperature (upstream default 5.0 = romba random -> idaiyila nirkkum). 0 = stable, 5 = pazhaya
+OMNI_CLASS_TEMP = float(os.environ.get("OMNI_CLASS_TEMP", "0.0"))
+OMNI_STEPS = int(os.environ.get("OMNI_STEPS", "32"))               # diffusion steps (adhigam = nalla quality, slow)
+TTS_TEXT_CLEAN = os.environ.get("TTS_TEXT_CLEAN", "1") != "0"      # TTS-ku anuppum munnaadi ... , - " pola pause-uruvaakkura kuriyeedugalai suththam seyyum
 OMNI_ENABLE = os.environ.get("OMNIVOICE", "1") != "0"        # 0 -> OmniVoice off
 OMNI_REF = os.environ.get("OMNI_REF", "orig")                # edge = Tamil kural reference (Tamil uchcharippu), orig = asal nadigar kural clone
 OMNI_PACE = os.environ.get("OMNI_PACE", "none")                # edge = Tamil TTS-oda vegam/nadai-ya eduthukkum, speed = OMNI_SPEED, none = model-oda vegam
@@ -2453,7 +2475,16 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
                 torch.manual_seed((sum(ord(ch) for ch in str(cid)) * 7919 + (getattr(_TL, 'bump', 0) + k * 3) * 104729) % 2**31)
             except Exception:  # noqa
                 pass
-            out = m.generate(text=text, ref_audio=ref[0], **kw)
+            skw = {} if bare or not OMNI.get("samp_ok", True) else dict(
+                num_step=OMNI_STEPS, position_temperature=OMNI_POS_TEMP, class_temperature=OMNI_CLASS_TEMP)
+            try:
+                out = m.generate(text=text, ref_audio=ref[0], **kw, **skw)
+            except TypeError as _te:                         # ilangai version indha options-a ethukkala -> options illaama
+                if not skw:
+                    raise
+                print("  OmniVoice sampling options support illa, default-la pogudhu:", str(_te)[:80])
+                OMNI["samp_ok"] = False
+                out = m.generate(text=text, ref_audio=ref[0], **kw)
             a = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
             if len(a) < int(0.2 * SR):
                 continue
@@ -2840,6 +2871,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         c = chars.get(ln["speaker"], {})
         system = style_text(c, ln.get("emotion", "neutral"), lang)
         text = re.sub(r"\s*\.\s*$", "", str(texts[i])).replace(" - ", ", ")   # nadu-vula 'padikkura' maadhiri full-stop varaadhu
+        text = tts_text_prep(text) or str(texts[i])
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
         orig_len = ln["end"] - ln["start"]
         allowed = max(orig_len, min(nxt - ln["start"] - 0.05, orig_len * 1.6 + 0.5))
@@ -3003,6 +3035,7 @@ def keep_original_where_undubbed(track, lines, audios):
 # ============================ QUALITY MODULE (reliability + original-dub feel) ============================
 ASR_CHECK = os.environ.get("ASR_CHECK", "1") != "0"                  # dub vari-a thirumba Whisper-la ketu text-oda othukkudhaa-nu paarkkum
 ASR_MODEL = os.environ.get("ASR_MODEL", "openai/whisper-small")
+ASR_MODEL_TA = os.environ.get("ASR_MODEL_TA", "vasista22/whisper-tamil-medium")   # Tamil-ku IIT-Madras fine-tuned Whisper (Apache-2.0) - small-a vida romba nalla Tamil ASR
 ASR_MAX_CER = float(os.environ.get("ASR_MAX_CER", "0.75"))           # idhukku mela 'ulaRal' -> marubadi uruvaakkum
 ASR_RETRIES = int(os.environ.get("ASR_RETRIES", "2"))
 WHISPER_FALLBACK = os.environ.get("WHISPER_FALLBACK", "1") != "0"    # Gemini script fail aanaa Whisper-la mattum
@@ -3015,7 +3048,7 @@ EQ_MAX_DB = float(os.environ.get("EQ_MAX_DB", "4"))
 LOUDNORM = os.environ.get("LOUDNORM", "1") != "0"                    # final mix loudness = asal video loudness
 _TL = threading.local()
 _asr_lock = threading.Lock()
-_ASR = {"pipe": None, "bad": False}
+_ASR = {"pipes": {}, "bad_models": set()}
 _ROOM = {}
 REPORT = {}
 
@@ -3030,27 +3063,33 @@ def free_gpu():
         pass
 
 
-def _asr_pipe():
-    if _ASR["bad"]:
-        return None
-    if _ASR["pipe"] is None:
+def _asr_pipe(lang_name="english"):
+    key = ASR_MODEL_TA if (str(lang_name).lower() == "tamil" and ASR_MODEL_TA) else ASR_MODEL
+    if key in _ASR["bad_models"]:
+        if key != ASR_MODEL:                                  # Tamil model load aagala -> pazhaya small-a use pannum
+            key = ASR_MODEL
+            if key in _ASR["bad_models"]:
+                return None
+        else:
+            return None
+    if key not in _ASR["pipes"]:
         try:
             import torch
             from transformers import pipeline
             if not torch.cuda.is_available():
                 raise RuntimeError("GPU illa -> ASR check off")
-            _ASR["pipe"] = pipeline("automatic-speech-recognition", model=ASR_MODEL, device=0,
-                                    torch_dtype=torch.float16)
-            print(f"  ASR model ready: {ASR_MODEL}")
+            _ASR["pipes"][key] = pipeline("automatic-speech-recognition", model=key, device=0,
+                                          torch_dtype=torch.float16)
+            print(f"  ASR model ready: {key}")
         except Exception as e:  # noqa
-            print("  ASR model load fail (check off):", str(e)[:150])
-            _ASR["bad"] = True
-            return None
-    return _ASR["pipe"]
+            print(f"  ASR model load fail ({key}):", str(e)[:150])
+            _ASR["bad_models"].add(key)
+            return _asr_pipe(lang_name) if key != ASR_MODEL else None
+    return _ASR["pipes"][key]
 
 
 def _asr_run(y16, lang_name, timestamps=False):
-    pipe = _asr_pipe()
+    pipe = _asr_pipe(lang_name)
     if pipe is None:
         return None
     with _asr_lock:
@@ -3608,6 +3647,61 @@ def write_srt(lines, texts, audios, lang):
     return path
 
 
+_OUT_SUB_CACHE = {}
+
+
+def find_output_sub(video):
+    """Output video-la vekka vendiya ORE subtitle: English (content padichu kandupidikkum).
+    English illa-naa mattum Tamil fallback. -> (kind, ref, label) | None ; kind = 'stream' | 'file'"""
+    key = os.path.abspath(video)
+    if key in _OUT_SUB_CACHE:
+        return _OUT_SUB_CACHE[key]
+    best = {"en": [], "ta": []}
+    try:
+        side = [f for f in glob.glob(os.path.join(os.path.dirname(key), "*.srt")) if "dubbed" not in os.path.basename(f)]
+        cands = []
+        for f_ in sorted(side):
+            cands.append(("file", f_, f"file {os.path.basename(f_)}", parse_srt_text(open(f_, encoding="utf-8", errors="ignore").read()), 3))
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+                            "stream=index,codec_name:stream_tags=language,title", "-of", "json", video], capture_output=True, text=True)
+        for st_ in json.loads(r.stdout or "{}").get("streams", []):
+            if st_.get("codec_name") not in _TEXT_SUB:
+                continue
+            tg = {k.lower(): str(v).lower() for k, v in (st_.get("tags") or {}).items()}
+            lang, title = tg.get("language", ""), tg.get("title", "")
+            idx = st_["index"]
+            tmp = os.path.join(WORK, f"outsub_probe_{idx}.srt")
+            rr = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", video, "-map", f"0:{idx}", "-f", "srt", tmp], capture_output=True)
+            if rr.returncode != 0 or not os.path.exists(tmp):
+                continue
+            it = parse_srt_text(open(tmp, encoding="utf-8", errors="ignore").read())
+            bonus = 2 if (lang in ("eng", "en", "tam", "ta") or "english" in title or "tamil" in title) else 0
+            if re.search(r"sign|song|forced|karaoke|lyric|commentary", title):
+                bonus -= 5                                    # Signs & Songs / forced track venaam
+            cands.append(("stream", idx, f"#{idx} {lang or '-'} '{title}'", it, bonus))
+        for kind, ref, lab, it, bonus in cands:
+            texts = [x["text"] for x in it]
+            if len(it) < 3:
+                continue
+            tr, er = _tamil_ratio(texts), _english_ratio(texts)
+            if tr >= 0.5:
+                best["ta"].append((bonus * 100 + len(it), kind, ref, lab))
+            elif er >= 0.22:
+                best["en"].append((bonus * 100 + len(it), kind, ref, lab))
+    except Exception as e:  # noqa
+        print("  output subtitle detect fail:", str(e)[:120])
+    pick = None
+    for k in ("en", "ta"):
+        if best[k]:
+            _, kind, ref, lab = sorted(best[k], key=lambda g: -g[0])[0]
+            pick = (kind, ref, lab)
+            print(f"  output subtitle ({k.upper()}): {lab}  (matha ellaa subtitle-um remove)")
+            break
+    _OUT_SUB_CACHE[key] = pick
+    return pick
+
+
+
 def mux_all(video, mixes, fmt):
     """Ellaa mozhi audio track-aiyum ORE video file-la serkkum (thaniththaniyaa varaadhu)."""
     check_cancel()
@@ -3616,19 +3710,24 @@ def mux_all(video, mixes, fmt):
     inputs = f'-i "{video}" ' + "".join(f'-i "{p}" ' for _, p in mixes)
     maps = "-map 0:v:0 " + "".join(f"-map {k + 1}:a " for k in range(n))
     sub_list = [(l_, SUBS[l_]) for l_, _ in mixes if SUBS.get(l_) and os.path.exists(SUBS[l_])] if SUBTITLES else []
-    for j, (_, sp) in enumerate(sub_list):                      # subtitle track-gal (ovvoru mozhikkum onnu)
+    keep = []                                                   # asal-la irundhu English subtitle MATTUM (matha ellaam remove)
+    if KEEP_ORIG_SUBS:
+        pk = find_output_sub(video)
+        if pk:
+            keep = [pk]
+    next_in = n + 1
+    for kind, ref, _lab in keep:                                # English subtitle MUDHALIL (default aagum)
+        if kind == "stream":
+            maps += f"-map 0:{ref} "
+        else:
+            inputs += f'-i "{ref}" '
+            maps += f"-map {next_in}:0 "
+            next_in += 1
+    for _, sp in sub_list:                                      # dub subtitle track-gal (irundhaa) adhukku appuram
         inputs += f'-i "{sp}" '
-        maps += f"-map {n + 1 + j}:0 "
-    orig_subs = []
-    if KEEP_ORIG_SUBS:                                          # asal (English) subtitle track-a appadiyae vechukkum
-        try:
-            pr = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries", "stream=index,codec_name",
-                                 "-of", "json", video], capture_output=True, text=True)
-            orig_subs = [x["index"] for x in json.loads(pr.stdout or "{}").get("streams", []) if x.get("codec_name") in _TEXT_SUB]
-        except Exception:  # noqa
-            orig_subs = []
-    for si in orig_subs:
-        maps += f"-map 0:{si} "
+        maps += f"-map {next_in}:0 "
+        next_in += 1
+    orig_subs = keep
     orig_t = is_mkv and ORIG_TRACK
     if orig_t:
         maps += "-map 0:a:0? "                      # asal audio kadaisi track-aa (ORIG_TRACK=1 mattum)
@@ -3642,11 +3741,18 @@ def mux_all(video, mixes, fmt):
         f"-disposition:a:{k} 0 " for k in range(1, n + (1 if orig_t else 0)))
     sub_codec = ""
     if sub_list or orig_subs:
-        sub_codec = f"-c:s {'srt' if is_mkv else 'mov_text'} " if sub_list else f"-c:s {'copy' if is_mkv else 'mov_text'} "
+        only_streams = not sub_list and all(k_ == "stream" for k_, _, _ in orig_subs)
+        sub_codec = f"-c:s {'copy' if (is_mkv and only_streams) else ('srt' if is_mkv else 'mov_text')} "
+        for j in range(len(orig_subs)):
+            meta += f'-metadata:s:s:{j} language=eng -metadata:s:s:{j} title="English" '
         for j, (l_, _) in enumerate(sub_list):
             jj = len(orig_subs) + j
             meta += f'-metadata:s:s:{jj} language={LANGS[l_]["tag"]} -metadata:s:s:{jj} title="{LANGS[l_]["name"]}" '
-        disp += "".join(f"-disposition:s:{j} 0 " for j in range(len(orig_subs), len(orig_subs) + len(sub_list)))
+        total_s = len(orig_subs) + len(sub_list)
+        if orig_subs:                                           # English subtitle thaan default (keezhe varum)
+            disp += "-disposition:s:0 default " + "".join(f"-disposition:s:{j} 0 " for j in range(1, total_s))
+        else:
+            disp += "".join(f"-disposition:s:{j} 0 " for j in range(total_s))
     tail = "" if is_mkv else "-movflags +faststart "
     out = f'"{OUTPUT_VIDEO}"'
     r = sh(f"ffmpeg -y {inputs}{maps}-c copy {sub_codec}{meta}{disp}{tail}{out}", check=False)
