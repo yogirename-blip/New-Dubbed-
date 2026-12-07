@@ -1444,7 +1444,7 @@ def load_external_script(path):
 
 
 # ------------------- English subtitle-first mode (SUB_FIRST) -------------------
-SUB_POLISH = os.environ.get("SUB_POLISH", "0" if os.environ.get("DUB_FAITHFUL", "1") != "0" else "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
+SUB_POLISH = os.environ.get("SUB_POLISH", "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
 SUB_FIRST = os.environ.get("SUB_FIRST", "1") != "0"        # input-la English subtitle irundhaa adhaiye script-aa edukkum (transcribe / gap-fill thevai illa)
 KEEP_ORIG_SUBS = os.environ.get("KEEP_ORIG_SUBS", "1") != "0"   # asal (English) subtitle track-a output-lum vechukkum
 _TEXT_SUB = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
@@ -1914,13 +1914,16 @@ INPUT:
 
 # ---- FAITHFUL (default ON): வசனம் மாறாம அசல் அர்த்தத்தோட டப் பண்ண ----
 DUB_FAITHFUL = os.environ.get("DUB_FAITHFUL", "1") != "0"
-FAITHFUL_BLOCK = """FAITHFUL DUBBING (this rule OVERRIDES any 'adapt' / 'rewrite' / 'shorten' advice above):
-This is a dub of an existing video, so the Tamil must say EXACTLY what the original line says, in natural spoken Tamil.
-- Keep every fact, name, number, question/statement type, and the speaker's attitude. Same meaning, same order of ideas.
-- Do NOT add new information, jokes, explanations or emotion that is not in the original. Do NOT drop an idea. Do NOT merge or reorder sentences.
-- Translate sentence by sentence. Prefer the plain, common spoken word over a fancy one. Keep proper names as they are.
-- Only change the grammar to spoken style (வந்தேன்->வந்தேன், இருக்கிறது->இருக்கு). If the line is too long for the time,
-  first drop fillers/repeated words; never change the meaning to make it shorter.
+FAITHFUL_BLOCK = """FAITHFUL BUT SPOKEN (this rule OVERRIDES any 'adapt' / 'rewrite' / 'shorten' advice above):
+The meaning must stay the same as the original line, but the WORDS must be how real people talk in everyday life.
+- Keep every fact, name, number, question/statement type and the speaker's attitude. Do NOT add new information, do NOT drop an idea.
+- Do NOT translate word by word. Say it the way a normal Tamil person says the same thing to family or friends in a casual chat:
+  short, relaxed, everyday words, Chennai / Kongu street talk. NEVER senthamil, book Tamil, news-reader Tamil or textbook Tamil.
+- Write it exactly as it is PRONOUNCED, so a voice reads it like a chat and not like a book. Spoken Tamil examples:
+  இருக்கிறது->இருக்கு, செய்கிறேன்->பண்றேன், வருகிறேன்->வரேன், போகிறேன்->போறேன், இல்லை->இல்ல, வேண்டும்->வேணும்,
+  என்று->ன்னு, நீங்கள்->நீங்க, அவர்கள்->அவங்க, எங்கே->எங்க, எப்படி இருக்கிறாய்->எப்படி இருக்க, நான் உன்னிடம் சொல்கிறேன்->உன்கிட்ட சொல்றேன்.
+- Never use bookish words like மற்றும், ஏனெனில், எனவே, ஆகையால், அவ்வாறு, தாங்கள், அனைவரும், உள்ளது, கூறினார், சென்றார்.
+- Keep proper names as they are. If the line is too long for the time, drop fillers first; never change the meaning to make it shorter.
 """
 
 
@@ -2351,7 +2354,11 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 break
             except Exception as e:  # noqa
                 OMNI["fails"] += 1
-                print(f"  OmniVoice fail ({OMNI['fails']}): {str(e)[:100]}")
+                print(f"  OmniVoice fail ({OMNI['fails']}): {str(e)[:160]}")
+                REPORT["omni_status"] = "speak error: " + (OMNI.get("last_err") or f"{type(e).__name__}: {str(e)[:200]}")
+                if OMNI["fails"] <= 2:
+                    import traceback
+                    print(traceback.format_exc()[-1500:])
                 time.sleep(0.5)
         if STRICT_VOICE and not _ALLOW_FALLBACK["v"] and OMNI["refs"].get(cid) is not None:
             raise RuntimeError("OmniVoice fail - kural maaraama irukka vera engine-ku pogala (marubadi try)")
@@ -2641,6 +2648,18 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
                     OMNI["refs_emo"][(cid, emo)] = (epath, None if (REF_TEXT_AUTO or ln.get("md")) else ln["original"])
                     break
         print(f"  OmniVoice emotion reference clips: {len(OMNI['refs_emo'])}")
+    for cid, rf in OMNI["refs"].items():                      # OmniVoice illaama edge-ku poyaalum asal nadigar pitch-ku kittaa irukkum
+        try:
+            if os.path.basename(rf[0]).startswith("ref_" + lang + "_") or cid not in edge_voices:
+                continue
+            f0_ = (OMNI.get("ref_stats", {}).get(cid) or {}).get("f0") or f0_median(read_wav(rf[0]))
+            if not f0_:
+                continue
+            base_ = 205.0 if chars.get(cid, {}).get("gender") == "female" else 125.0
+            hz_ = int(max(-35, min(35, 0.6 * (f0_ - base_))))
+            edge_voices[cid] = (edge_voices[cid][0], hz_)
+        except Exception as e:  # noqa
+            print(f"  edge pitch match {cid} skip:", str(e)[:80])
     n_orig = sum(1 for v in OMNI["refs"].values() if not os.path.basename(v[0]).startswith("ref_" + lang + "_"))
     print(f"  OmniVoice reference: {len(OMNI['refs'])}/{len(chars)} characters ({n_orig} asal kural clone, "
           f"{len(OMNI['refs']) - n_orig} edge-tts reference)")
@@ -2810,6 +2829,87 @@ def omni_ensure_ref(cid):
     return got
 
 
+def _omni_to_np(out, m):
+    """OmniVoice output (list / tensor / cuda tensor / vera sample-rate) -> SR float32 numpy."""
+    x = out[0] if isinstance(out, (list, tuple)) else out
+    try:
+        import torch
+        if torch.is_tensor(x):
+            x = x.detach().float().cpu().numpy()
+    except Exception:  # noqa
+        pass
+    a = np.asarray(x, dtype=np.float32).reshape(-1)
+    sr = getattr(m, "sampling_rate", None) or getattr(getattr(m, "config", None), "sampling_rate", None) or SR
+    try:
+        sr = int(sr)
+    except Exception:  # noqa
+        sr = SR
+    if sr > 0 and sr != SR:
+        from math import gcd
+        from scipy.signal import resample_poly
+        g = gcd(sr, SR)
+        a = resample_poly(a, SR // g, sr // g).astype(np.float32)
+    return a
+
+
+def _omni_ref_text(ref):
+    """OmniVoice-oda ulla ASR (Whisper) load aagalena, namma ASR-la reference clip-oda text edukkum."""
+    cache = OMNI.setdefault("ref_txt", {})
+    key = ref[0]
+    if key in cache:
+        return cache[key]
+    t = None
+    try:
+        out = _asr_run(_to16k(read_wav(key)), "english")
+        t = (out or {}).get("text", "").strip() or None
+    except Exception as e:  # noqa
+        print("  ref text ASR fail:", str(e)[:100])
+    cache[key] = t
+    return t
+
+
+def _omni_generate(m, text, ref, kw, skw, bare=False):
+    """m.generate-a pala vidhamaa try pannum (language / duration / ref_text options pirachanai pannina adhai vittuttu).
+    Velai seiyra variant-a nyabagam vachukkum. Ellaam fail na ORIGINAL error-a OMNI['last_err']-la vaikkum."""
+    if bare:
+        order = [("bare", {}, False)]
+    else:
+        k_nolang = {k: v for k, v in kw.items() if k != "language"}
+        k_min = {k: v for k, v in kw.items() if k not in ("language", "duration", "speed")}
+        order = [("full", dict(kw, **skw), False)]
+        if "language" in kw:
+            order.append(("no-lang", dict(k_nolang, **skw), False))
+        order.append(("min", dict(k_min), False))
+        if not k_min.get("ref_text"):
+            order.append(("own-asr", dict(k_min), True))
+        order.append(("bare", {}, False))
+    pref = OMNI.get("variant")
+    if pref:
+        order.sort(key=lambda t: 0 if t[0] == pref else 1)
+    last = None
+    for name, extra, need_asr in order:
+        e = dict(extra)
+        if need_asr:
+            rt = _omni_ref_text(ref)
+            if not rt:
+                continue
+            e["ref_text"] = rt
+        try:
+            out = m.generate(text=text, ref_audio=ref[0], **e)
+            a = _omni_to_np(out, m)
+            if OMNI.get("variant") != name and not bare:
+                OMNI["variant"] = name
+                print(f"  OmniVoice generate OK (variant: {name})")
+            return a
+        except Exception as ex:  # noqa
+            last = ex
+            OMNI["last_err"] = f"{name}: {type(ex).__name__}: {str(ex).strip()[:220]}"
+            print("  OmniVoice generate fail ->", OMNI["last_err"])
+            if "out of memory" in str(ex).lower():
+                free_gpu()
+    raise last or RuntimeError("OmniVoice generate fail")
+
+
 def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=False):
     m = OMNI["model"]
     ref = OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
@@ -2854,15 +2954,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
                     skw["position_temperature"] = OMNI_POS_TEMP
                 if OMNI_CLASS_TEMP >= 0:
                     skw["class_temperature"] = OMNI_CLASS_TEMP
-            try:
-                out = m.generate(text=text, ref_audio=ref[0], **kw, **skw)
-            except TypeError as _te:                         # ilangai version indha options-a ethukkala -> options illaama
-                if not skw:
-                    raise
-                print("  OmniVoice sampling options support illa, default-la pogudhu:", str(_te)[:80])
-                OMNI["samp_ok"] = False
-                out = m.generate(text=text, ref_audio=ref[0], **kw)
-            a = np.asarray(out[0] if isinstance(out, (list, tuple)) else out, dtype=np.float32).reshape(-1)
+            a = _omni_generate(m, text, ref, kw, skw, bare)
             if len(a) < int(0.2 * SR):
                 continue
             a = squeeze_pauses(trim_silence(a))
@@ -3281,6 +3373,8 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         system = style_text(c, ln.get("emotion", "neutral"), lang)
         text = re.sub(r"\s*\.\s*$", "", str(texts[i])).replace(" - ", ", ")   # nadu-vula 'padikkura' maadhiri full-stop varaadhu
         text = tts_text_prep(text) or str(texts[i])
+        if lang == "ta":
+            text = colloquial(text)                    # kadaisi nimisham varaikkum 'ezhuthu Tamil' irundha pechu Tamil-aa maatthum
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
         orig_len = ln["end"] - ln["start"]
         allowed = max(orig_len, min(nxt - ln["start"] - 0.05, orig_len * 1.6 + 0.5))
