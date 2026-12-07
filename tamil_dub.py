@@ -176,10 +176,20 @@ except BaseException as e:
         r = r.__cause__ or r.__context__
         seen += 1
     try:
-        import torch as _t, torchaudio as _a
-        print("VERS: torch", _t.__version__, "torchaudio", _a.__version__)
+        import torch as _t0
+        print("VERS: torch", _t0.__version__)
+    except BaseException as e0:
+        print("VERS: torch import fail:", type(e0).__name__, str(e0)[:200])
+    try:
+        import torchaudio as _a
+        print("VERS: torchaudio", _a.__version__)
     except BaseException as e2:
-        print("VERS: torch/torchaudio import fail:", type(e2).__name__, str(e2)[:200])
+        print("VERS: torchaudio import fail:", type(e2).__name__, str(e2)[:150])
+    try:
+        import torchvision as _v
+        print("VERS: torchvision", _v.__version__)
+    except BaseException as e3:
+        print("VERS: torchvision import fail:", type(e3).__name__, str(e3)[:150])
     try:
         import transformers as _tf
         print("VERS: transformers", _tf.__version__)
@@ -215,7 +225,8 @@ def _omni_import_test():
         return False, f"ROOT: import test error: {e}"
     if r.returncode == 0:
         return True, ""
-    return False, ((r.stdout or "") + (r.stderr or "")).strip()[-3000:]
+    head = [l for l in (r.stdout or "").splitlines() if l.startswith(("ROOT:", "VERS:"))]
+    return False, "\n".join(head) + "\n" + ((r.stderr or "")).strip()[-2500:]
 
 
 def _root_of(err):
@@ -246,14 +257,19 @@ def ensure_omni_deps():
             if repeat:
                 break                                  # install panniyum varalai -> thodara vendaam
             _pip([_PIPMAP.get(mod, mod)])
-        elif any(w in low for w in ("torchaudio", "torchvision", "torchcodec", "undefined symbol", "libtorch", "libcudart", "cuda")):
-            tv = re.search(r"torch (\d+\.\d+\.\d+)", vers or "")
-            if not repeat and tv:
-                _pip([f"torchaudio=={tv.group(1)}"])
+        elif any(w in err.lower() for w in ("torchvision", "torchaudio", "torchcodec", "undefined symbol", "libtorch",
+                                            "libcudart", "does not exist")):
+            tv = re.search(r"torch (\d+)\.(\d+)\.(\d+)", vers or "")
+            if tv and not repeat:                      # torch 2.8.x -> torchvision 0.23.*, torchaudio 2.8.x (version match vendum)
+                maj, mnr, pat = tv.group(1), int(tv.group(2)), tv.group(3)
+                print(f"    torch {maj}.{mnr}.{pat}-kku torchvision/torchaudio match pannuren...")
+                _pip([f"torchaudio=={maj}.{mnr}.{pat}", f"torchvision==0.{mnr + 15}.*"])
             elif not repeat:
-                _pip(["torchaudio", "torchcodec"])
-            else:
+                _pip(["torchaudio", "torchvision"])
+            elif tries <= 3:
                 _pip(["torchcodec"])
+            else:
+                break
         elif "transformers" in low or "higgs" in low:
             if not repeat:
                 _pip(["-U", "transformers>=5.4.0", "huggingface_hub", "tokenizers", "soxr", "accelerate"])
