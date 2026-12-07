@@ -2081,6 +2081,11 @@ def edge_tts_np(text, ev, emotion="neutral"):
                 os.remove(t)
 
 
+def _eng(name):
+    e = STATS.setdefault("engine", {})
+    e[name] = e.get(name, 0) + 1
+
+
 def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     """OmniVoice -> Gemini -> edge-tts. (ethuvum fail aanaa exception)"""
     if cid is not None and OMNI["model"] is not None:
@@ -2089,6 +2094,7 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 a = omni_speak(text, cid, ev, emotion, lang, bare=(_try >= 2))   # 3-vadhu try-la options illaama (varaadha varigal fix)
                 if a is not None:
                     OMNI["fails"] = 0
+                    _eng("OmniVoice")
                     return a
                 break
             except Exception as e:  # noqa
@@ -2104,6 +2110,7 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
         try:
             a = tts(text, voice, system)
             _state_tts["fails"] = 0
+            _eng("Gemini")
             return a
         except Exception as e:  # noqa
             _state_tts["fails"] += 1
@@ -2114,7 +2121,9 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     last = None
     for _ in range(3):
         try:
-            return edge_tts_np(text, ev, emotion)
+            _a = edge_tts_np(text, ev, emotion)
+            _eng("edge")
+            return _a
         except Exception as e:  # noqa
             last = e
             time.sleep(2)
@@ -2208,11 +2217,13 @@ def omni_load():
         return OMNI["model"]
     OMNI["tried"] = True
     if not OMNI_ENABLE:
+        REPORT["omni_status"] = "OMNIVOICE=0 (off)"
         return None
     try:
         import torch
         if not torch.cuda.is_available():
             print("  GPU illa -> OmniVoice skip")
+            REPORT["omni_status"] = "GPU illa"
             return None
         try:
             import omnivoice  # noqa
@@ -2228,8 +2239,17 @@ def omni_load():
         print("  OmniVoice ready")
     except Exception as e:  # noqa
         print("  OmniVoice load fail:", str(e)[:200])
+        REPORT["omni_status"] = "load fail: " + str(e)[:80]
         OMNI["model"] = None
     return OMNI["model"]
+
+
+def _ref_gender_ok(gender, f0):
+    if not f0:
+        return True
+    if gender == "female":
+        return f0 >= 150
+    return f0 <= 190
 
 
 def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
@@ -2270,6 +2290,41 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
             REPORT["ref_generic"] = REPORT.get("ref_generic", 0) + 1
         if got:
             OMNI["refs"][cid] = got
+    for cid in list(OMNI["refs"].keys()):                    # reference clip-oda gender character-oda gender-ku othukkanum (pombalaikku aambala kural varaama)
+        try:
+            c_ = chars.get(cid, {})
+            if c_.get("age") == "child" or os.path.basename(OMNI["refs"][cid][0]).startswith("ref_" + lang + "_"):
+                continue
+            g_ = c_.get("gender", "male")
+            f0_ = f0_median(read_wav(OMNI["refs"][cid][0]))
+            if _ref_gender_ok(g_, f0_):
+                continue
+            print(f"  ⚠️ ref {cid}: gender {g_} aanaa reference pitch {f0_:.0f}Hz (opposite) -> maatthuren")
+            alt, best_d = None, 0.0
+            if mask is not None:
+                for ln in lines:
+                    d = ln["end"] - ln["start"]
+                    if ln.get("speaker") != cid or d < 1.2 or d <= best_d:
+                        continue
+                    if any(o is not ln and o["start"] < ln["end"] and o["end"] > ln["start"] for o in lines):
+                        continue
+                    ca = _cut_voc(voc, ln["start"], ln["start"] + min(d, 8.0))
+                    fa = f0_median(ca)
+                    if len(ca) >= int(1.0 * SR) and fa and _ref_gender_ok(g_, fa):
+                        alt, best_d = ca, d
+            path = os.path.join(WORK, f"ref_{cid}.wav")
+            if alt is not None:
+                write_wav(path, alt, SR)
+                OMNI["refs"][cid] = (path, None)
+            else:
+                ev = edge_voices.get(cid, (first_edge, 0))
+                epath = os.path.join(WORK, f"ref_{lang}_{cid}.wav")
+                write_wav(epath, edge_tts_np(ref_text, ev), SR)
+                OMNI["refs"][cid] = (epath, ref_text)
+                REPORT["ref_generic"] = REPORT.get("ref_generic", 0) + 1
+            REPORT["ref_gender"] = REPORT.get("ref_gender", 0) + 1
+        except Exception as e:  # noqa
+            print(f"  ref gender check {cid} skip:", str(e)[:100])
     OMNI["ref_stats"] = {}                                   # character -> {emb, f0} (kural check-ku)
     if VOICE_MATCH:
         for cid, rf in OMNI["refs"].items():
@@ -2851,7 +2906,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
-    STATS.update(sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, pauses_fixed=0, knn_used=0, knn_total=0, knn_gain=[], sims={}, lines_total=len(lines))
+    STATS.update(engine={}, sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, pauses_fixed=0, knn_used=0, knn_total=0, knn_gain=[], sims={}, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -3302,6 +3357,42 @@ def merge_similar_speakers(script):
 
 SPK_VERIFY = os.environ.get("SPK_VERIFY", "1") != "0"                # ovvoru variyum asal kural-oda yaaru pesinaanu embedding-la check pannum
 SPK_VERIFY_MARGIN = float(os.environ.get("SPK_VERIFY_MARGIN", "0.12"))
+SPK_VERIFY_SUB = os.environ.get("SPK_VERIFY_SUB", "0") == "1"       # 1 -> subtitle script-layum embedding-la speaker maathum (siru video-la thappaa maatha vaaippu)
+
+
+def fix_gender_mismatch(chars, lines, voc):
+    """Pombala vari aambala character-ku (alladhu opposite) poyirundhaa: asal kural pitch (f0) paarthu sari character-ku maatthum.
+    Romba urudhiyaana (outlier) variyai mattum maatthum. -> 'pombala aambala kural-la varudhu' fix."""
+    males = [c for c, v in chars.items() if v.get("gender") == "male" and v.get("age") != "child"]
+    females = [c for c, v in chars.items() if v.get("gender") == "female" and v.get("age") != "child"]
+    if not males or not females:
+        return 0
+    f0s = {}
+    for i, ln in enumerate(lines):
+        d = ln["end"] - ln["start"]
+        if d < 1.2 or any(o is not ln and o["start"] < ln["end"] and o["end"] > ln["start"] for o in lines):
+            continue
+        f = f0_median(_cut_voc(voc, ln["start"], ln["start"] + min(d, 8.0)))
+        if f:
+            f0s[i] = f
+    cnt = {c: sum(1 for l in lines if l["speaker"] == c) for c in chars}
+    moved = 0
+    for i, f in sorted(f0s.items()):
+        ln = lines[i]
+        c = ln["speaker"]
+        g = chars.get(c, {}).get("gender")
+        rest = [f0s[j] for j in f0s if j != i and lines[j]["speaker"] == c]
+        m = float(np.median(rest)) if rest else None
+        tgt = None
+        if g == "male" and ((m is not None and f >= 190 and f >= 1.45 * m) or (m is None and f >= 230)):
+            tgt = max(females, key=lambda x: cnt.get(x, 0))
+        elif g == "female" and ((m is not None and f <= 140 and f <= m / 1.35) or (m is None and f <= 115)):
+            tgt = max(males, key=lambda x: cnt.get(x, 0))
+        if tgt:
+            print(f"  gender check: {ln['start']:.1f}s {c} ({g}, pitch {f:.0f}Hz) -> {tgt}")
+            ln["speaker"] = tgt
+            moved += 1
+    return moved
 
 
 def verify_speakers(script):
@@ -3314,19 +3405,21 @@ def verify_speakers(script):
     if not os.path.exists(voc) or not lines:
         return 0, 0
     moved = dropped = 0
+    sub_src = bool(script.get("sub_source"))                    # subtitle-la irundhu vandha vari = unmaiyaana dialogue -> NEEKKAADHU
     try:
         mask = speech_mask(voc)
         keep = []
         for ln in lines:                                        # kural-ae illaadha idam -> karpanai vari
             a, b = int(ln["start"] / FRAME), int(ln["end"] / FRAME)
             frac = float(mask[a:b].mean()) if b > a else 1.0
-            if ln["end"] - ln["start"] >= 0.5 and frac < 0.08 and not _in_song(ln["start"], ln["end"]):
+            if ln["end"] - ln["start"] >= 0.5 and frac < 0.08 and not _in_song(ln["start"], ln["end"]) and not sub_src:
                 dropped += 1
                 print(f"  verify: {ln['start']:.1f}-{ln['end']:.1f}s asal audio-la kural illa -> vari neekkapattadhu")
                 continue
             keep.append(ln)
         lines[:] = keep
-        if len(chars) >= 2 and _spk_clf() is not None:
+        moved += fix_gender_mismatch(chars, lines, voc)
+        if len(chars) >= 2 and _spk_clf() is not None and (not sub_src or SPK_VERIFY_SUB):
             embs = []
             for i, ln in enumerate(lines):
                 d = ln["end"] - ln["start"]
@@ -3847,11 +3940,18 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if STATS.get("undubbed"):
             progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
                      f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
+        if STATS.get("engine") and not STATS["engine"].get("OmniVoice"):
+            progress(f"⚠️ OmniVoice வேலை செய்யல ({REPORT.get('omni_status', 'காரணம் தெரியல')}) -> Gemini/edge பொது குரல் பயன்படுத்தப்பட்டது. "
+                     f"அதனாலதான் அசல் குரல் match ஆகாது, படிக்கிற மாதிரி இருக்கும். Kaggle-ல GPU ON, internet ON இருக்கான்னு பாருங்க.")
         rep_ = [f"📊 {L['native']} report: {STATS.get('lines_total', 0)} வரிகள்"]
+        if STATS.get("engine"):
+            rep_.append("குரல் இன்ஜின்: " + ", ".join(f"{k} {v}" for k, v in STATS["engine"].items()))
         if STATS.get("sped"):
             rep_.append(f"{STATS['sped']} வரிகள் வேகப்படுத்தப்பட்டன")
         if STATS.get("shortened"):
             rep_.append(f"{STATS['shortened']} சுருக்கப்பட்டன")
+        if REPORT.get("ref_gender"):
+            rep_.append(f"{REPORT['ref_gender']} reference gender சரிசெய்தல்")
         if REPORT.get("ref_generic"):
             rep_.append(f"⚠️ {REPORT['ref_generic']} characters-ku asal குரல் clip கிடைக்கல")
         if STATS.get("voice_retry") or STATS.get("pitch_fixed"):
