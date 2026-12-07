@@ -1630,8 +1630,8 @@ def find_input_subs(video):
     return out
 
 
-def _run_sub_clip_once(clip, off, chars, items, lang="en"):
-    f = upload_wait(clip)
+def _run_sub_clip_once(clip, off, chars, items, lang="en", use_video=True):
+    f = upload_wait(clip) if use_video else None
     roster = ""
     if chars:
         roster = ("Characters already known from earlier clips. The SAME person must ALWAYS keep the SAME id. Match by face, "
@@ -1646,11 +1646,12 @@ def _run_sub_clip_once(clip, off, chars, items, lang="en"):
             rows.append({"id": i, "sec": round(sec, 1), "max_chars": max(6, int(sec * 11)), "en": it["text"],
                          "prev": items[i - 1]["text"] if i else "", "next": items[i + 1]["text"] if i + 1 < len(items) else ""})
     prompt = (SUB_TA_PROMPT if lang == "ta" else SUB_SCRIPT_PROMPT).format(roster=roster, items=json.dumps(rows, ensure_ascii=False))
-    resp = gen([f, prompt], types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5), what="script")
-    try:
-        client.files.delete(name=f.name)
-    except Exception:  # noqa
-        pass
+    resp = gen([f, prompt] if use_video else [prompt], types.GenerateContentConfig(response_mime_type="application/json", temperature=0.5), what="script")
+    if f is not None:
+        try:
+            client.files.delete(name=f.name)
+        except Exception:  # noqa
+            pass
     data = parse_json(resp.text)
     for c in data.get("characters", []):
         if "id" in c:
@@ -1664,10 +1665,10 @@ def _run_sub_clip_once(clip, off, chars, items, lang="en"):
     return got
 
 
-def run_sub_clip(clip, off, chars, items, lang="en"):
+def run_sub_clip(clip, off, chars, items, lang="en", use_video=True):
     for _ in range(max(1, len(KEYS)) * 2):
         try:
-            return _run_sub_clip_once(clip, off, chars, items, lang)
+            return _run_sub_clip_once(clip, off, chars, items, lang, use_video)
         except KeyRotated:
             continue
     raise RuntimeError("ellaa Gemini key-um quota theernthuchu")
@@ -1705,11 +1706,23 @@ def script_from_subs(video, subs, lang="en", en_items=None):
                     break
                 print(f"  chunk {i + 1}: {len(missing)} varigal Tamil illa (try {attempt + 1}/3)")
             except Exception as e:  # noqa
+                REPORT["script_err"] = str(e)[:160]
                 print(f"  chunk {i + 1} fail (try {attempt + 1}/3): {str(e)[:150]}")
                 time.sleep(5)
+        key0_ = "speaker" if lang == "ta" else "tamil"
+        if any(not str(got.get(k, {}).get(key0_, "")).strip() for k in range(len(items))):
+            try:                                          # video upload / video call fail aanaalum: text mattum anuppi marubadi
+                print(f"  chunk {i + 1}: video illaama text-only try...")
+                got2 = run_sub_clip(clip, off, chars, items, lang, use_video=False)
+                for k_, v_ in got2.items():
+                    if not str(got.get(k_, {}).get(key0_, "")).strip():
+                        got[k_] = v_
+            except Exception as e:  # noqa
+                REPORT["script_err"] = str(e)[:160]
+                print(f"  chunk {i + 1} text-only fail: {str(e)[:150]}")
         for k, it in enumerate(items):
             g = got.get(k) or {}
-            tamil = it["text"] if lang == "ta" else str(g.get("tamil", "")).strip()
+            tamil = it["text"] if lang == "ta" else (str(g.get("tamil", "")).strip() or "[[TR]]")
             lines.append({"start": round(it["start"] + off, 2), "end": round(it["end"] + off, 2),
                           "speaker": str(g.get("speaker", "C1")), "original": "", "english": it.get("en", "") if lang == "ta" else it["text"],
                           "tamil": tamil, "to": g.get("to", ""), "scene": g.get("scene", ""),
@@ -1956,6 +1969,16 @@ def step_translate(script, lang):
     """Ellaa varigalaiyum {lang}-la mozhipeyarkkum. Cache: work/script_<lang>.json. Tamil -> script['tamil']."""
     lines, chars = script["lines"], script["characters"]
     if lang == "ta":
+        blank = [ln for ln in lines if not str(ln.get("tamil", "")).strip() and (ln.get("english") or ln.get("original"))]
+        if blank:
+            print(f"  {len(blank)} varigalukku Tamil illa -> Gemini/NLLB-la ippo mozhipeyarkkurom")
+            for ln in blank:
+                ln["tamil"] = "[[TR]]"
+                ln["english"] = ln.get("english") or ln.get("original")
+            fill_tamil_placeholders(blank)                    # (list-a maatrum; thorkaadha varigal [[TR]]-laeye nirkkum)
+            for ln in blank:
+                if ln.get("tamil") == "[[TR]]":
+                    ln["tamil"] = ""
         return [str(ln.get("tamil", "")) for ln in lines]
     L = LANGS[lang]
     path = os.path.join(WORK, f"script_{lang}.json")
@@ -3700,6 +3723,13 @@ def fill_tamil_placeholders(lines):
                     part[int(it["id"])]["tamil"] = str(it["tamil"]).strip()
         except Exception as e:  # noqa
             print("  fallback translate fail:", str(e)[:120])
+    left = [l for l in todo if l.get("tamil") == "[[TR]]"]
+    if left:                                                  # Gemini mudiyala -> offline NLLB (internet/quota thevai illa)
+        print(f"  {len(left)} varigal Gemini-la varala -> NLLB offline try...")
+        got_ = nllb_translate({i: (l.get("english") or "") for i, l in enumerate(left) if l.get("english")}, "ta")
+        for i, t in got_.items():
+            if t and in_script(t, LANGS["ta"]["rng"]):
+                left[i]["tamil"] = colloquial(t)
     before = len(lines)
     lines = [l for l in lines if l.get("tamil") != "[[TR]]"]
     if before != len(lines):
@@ -4384,6 +4414,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
     check_cancel()
     _P("📝 Script எழுதுறேன் (யார் என்ன பேசுறாங்க + நேரம்)...", 30)
     script = step_script(video)
+    if REPORT.get("script_err"):
+        progress(f"⚠️ Gemini script call-ல பிரச்சனை: {REPORT['script_err']} -> text-only / offline மொழிபெயர்ப்புக்கு மாறினேன். API key / quota பாருங்க.")
     if "ta" in langs and not script.get("tamil_done"):
         _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
         finish_tamil(script)
