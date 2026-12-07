@@ -163,9 +163,32 @@ def _ver_tuple(v):
     return tuple(out)
 
 
-_OMNI_TEST = ("import torch, soxr\n"
-              "from transformers import HiggsAudioV2TokenizerModel\n"
-              "from omnivoice import OmniVoice\n")
+_OMNI_TEST = r"""
+import sys, traceback
+try:
+    import torch, soxr
+    from transformers import HiggsAudioV2TokenizerModel
+    from omnivoice import OmniVoice
+except BaseException as e:
+    r = e
+    seen = 0
+    while (r.__cause__ or r.__context__) is not None and seen < 10:
+        r = r.__cause__ or r.__context__
+        seen += 1
+    try:
+        import torch as _t, torchaudio as _a
+        print("VERS: torch", _t.__version__, "torchaudio", _a.__version__)
+    except BaseException as e2:
+        print("VERS: torch/torchaudio import fail:", type(e2).__name__, str(e2)[:200])
+    try:
+        import transformers as _tf
+        print("VERS: transformers", _tf.__version__)
+    except BaseException:
+        pass
+    print("ROOT:", type(r).__name__ + ":", str(r).replace(chr(10), " ")[:500])
+    traceback.print_exc()
+    sys.exit(1)
+"""
 OMNI_BOOT = {"ok": None, "err": ""}
 _PIPMAP = {"sklearn": "scikit-learn", "cv2": "opencv-python-headless", "PIL": "pillow", "yaml": "pyyaml"}
 
@@ -183,51 +206,75 @@ def _pip(args, timeout=1500):
 
 
 def _omni_import_test():
-    """Puthu python process-la OmniVoice import aagudhaanu paarkkum (unmaiyaana error-a kaattum)."""
+    """Puthu python process-la OmniVoice import aagudhaanu paarkkum. Transformers 'Could not import module' nu mooditta
+    ORIGINAL error-a (ROOT) edukkum."""
+    env = dict(os.environ, TRANSFORMERS_VERBOSITY="debug")
     try:
-        r = subprocess.run([sys.executable, "-c", _OMNI_TEST], capture_output=True, text=True, timeout=900)
+        r = subprocess.run([sys.executable, "-c", _OMNI_TEST], capture_output=True, text=True, timeout=900, env=env)
     except Exception as e:  # noqa
-        return False, f"import test error: {e}"
+        return False, f"ROOT: import test error: {e}"
     if r.returncode == 0:
         return True, ""
-    return False, (r.stderr or r.stdout).strip()[-1500:]
+    return False, ((r.stdout or "") + (r.stderr or "")).strip()[-3000:]
+
+
+def _root_of(err):
+    m = re.findall(r"^ROOT: (.*)$", err, flags=re.M)
+    return (m[-1] if m else (err.strip().splitlines() or ["?"])[-1])[:400]
 
 
 def ensure_omni_deps():
-    """OmniVoice (asal kural clone) vendiya packages-a TANAA sari pannum. Munnaadi pip silent-a fail aagi 'OmniVoice vela seiyala'
-    nu varum; ippo unmaiyaana error-a padichu, adhukku thaguntha package-a install pannitu, marubadi test pannum."""
+    """OmniVoice (asal kural clone) vendiya packages-a TANAA sari pannum. Unmaiyaana (ROOT) error-a padichu adhukku thaguntha fix."""
     if os.environ.get("OMNIVOICE", "1") == "0":
         return
     had_tf = "transformers" in sys.modules
     ok, err = _omni_import_test()
-    changed, tries, last_line = False, 0, None
+    changed, tries, seen = False, 0, set()
     while not ok and tries < 6:
         tries += 1
-        line = (err.strip().splitlines() or ["?"])[-1][:220]
-        print(f"  OmniVoice import fail (try {tries}): {line}")
-        m = re.search(r"No module named '([\w\.\-]+)'", err)
+        root = _root_of(err)
+        vers = " | ".join(re.findall(r"^VERS: (.*)$", err, flags=re.M))
+        print(f"  OmniVoice import fail (try {tries}): {root}")
+        if vers:
+            print(f"    versions: {vers}")
+        low = root.lower()
+        repeat = root in seen
+        seen.add(root)
+        m = re.search(r"No module named '([\w\.\-]+)'", root)
         if m:
             mod = m.group(1).split(".")[0]
+            if repeat:
+                break                                  # install panniyum varalai -> thodara vendaam
             _pip([_PIPMAP.get(mod, mod)])
-        elif line == last_line:                       # same error thirumba -> adutha level
-            if tries <= 3:
+        elif any(w in low for w in ("torchaudio", "torchvision", "torchcodec", "undefined symbol", "libtorch", "libcudart", "cuda")):
+            tv = re.search(r"torch (\d+\.\d+\.\d+)", vers or "")
+            if not repeat and tv:
+                _pip([f"torchaudio=={tv.group(1)}"])
+            elif not repeat:
+                _pip(["torchaudio", "torchcodec"])
+            else:
+                _pip(["torchcodec"])
+        elif "transformers" in low or "higgs" in low:
+            if not repeat:
+                _pip(["-U", "transformers>=5.4.0", "huggingface_hub", "tokenizers", "soxr", "accelerate"])
+            elif tries <= 3:
                 _pip(["-U", "--pre", "transformers"])
             else:
                 _pip(["-U", "git+https://github.com/huggingface/transformers.git"])
-        elif "HiggsAudioV2" in err or "transformers" in err.lower():
-            _pip(["-U", "transformers>=5.4.0", "huggingface_hub", "tokenizers", "soxr", "accelerate"])
-        elif "huggingface_hub" in err or "tokenizers" in err:
-            _pip(["-U", "huggingface_hub", "tokenizers"])
+        elif "huggingface_hub" in low or "tokenizers" in low or "safetensors" in low:
+            _pip(["-U", "huggingface_hub", "tokenizers", "safetensors"])
         else:
+            if repeat:
+                break
             _pip(["-U", "transformers>=5.4.0", "soxr", "accelerate", "omnivoice"])
-        last_line = line
         changed = True
         ok, err = _omni_import_test()
     OMNI_BOOT.update(ok=ok, err=err)
     if ok:
         print("  OmniVoice packages OK" + (" (sari seyyappattathu)" if changed else ""))
     else:
-        print("  ❌ OmniVoice packages sari aagala. Unmaiyaana error:\n" + err[-1200:])
+        print("  ❌ OmniVoice packages sari aagala. UNMAIYAANA KAARANAM (ROOT):\n  " + _root_of(err))
+        print("  --- full details ---\n" + err[-2500:])
     if ok and changed and had_tf and not os.environ.get("_ND_REEXEC"):
         print("  packages maaritchu -> process-a marubadi thodangurom (oru thadavai mattum)...")
         os.environ["_ND_REEXEC"] = "1"
@@ -2349,7 +2396,7 @@ def omni_load():
         elif "out of memory" in _m.lower():
             hint = " | GPU memory illa - bot restart"
         if OMNI_BOOT.get("ok") is False and OMNI_BOOT.get("err"):
-            last = (OMNI_BOOT["err"].strip().splitlines() or [last])[-1][:170]
+            last = _root_of(OMNI_BOOT["err"])[:200]
         OMNI["status"] = "load fail: " + last + hint
         REPORT["omni_status"] = OMNI["status"]
         OMNI["model"] = None
