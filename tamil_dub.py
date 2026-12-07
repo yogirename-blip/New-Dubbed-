@@ -55,7 +55,7 @@ _OMNI_ENSURED = VOICE_MODE == "clone"                              # fixed mode-
 # ---- SUBTITLE MODE: off | soft (on/off panna mudiyum track) | burn (video-la ottiya Tamil subtitle) | both ----
 SUB_MODE     = os.environ.get("SUB_MODE", "").strip().lower()      # kaali = SUBTITLES=1 irundhaa soft, illaina off
 SUB_FONT     = os.environ.get("SUB_FONT", "Nirmala UI" if os.name == "nt" else "Noto Sans Tamil")
-SUB_SIZE     = int(os.environ.get("SUB_SIZE", "22"))                # burn subtitle font size (1080p-ku ~22-28)
+SUB_SIZE     = int(os.environ.get("SUB_SIZE", "12"))                # burn subtitle size (libass 288-line alavu: 12 = ~4% uyaram, periya venumna 14-16)
 SUB_FONTS_DIR = os.environ.get("SUB_FONTS_DIR", "")                # font folder (venumna): Linux-la Noto Sans Tamil .ttf irukkura idam
 # ----------------------------------------------------------------------------
 
@@ -4053,7 +4053,7 @@ def burn_subs(video, srt, out):
     name = "burn_sub.srt"
     shutil.copy(srt, os.path.join(WORK, name))
     force = (f"FontName={SUB_FONT},FontSize={SUB_SIZE},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-             f"BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=28")
+             f"BorderStyle=1,Outline=1,Shadow=0,Alignment=2,MarginV=14")
     vf = f"subtitles={name}:force_style='{force}'"
     if SUB_FONTS_DIR:
         vf = f"subtitles={name}:fontsdir='{SUB_FONTS_DIR}':force_style='{force}'"
