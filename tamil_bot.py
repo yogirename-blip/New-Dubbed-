@@ -98,9 +98,10 @@ def bar(pct, n=10):
 
 
 class Job:
-    def __init__(self, event, fmt, send, langs):
+    def __init__(self, event, fmt, send, langs, voice="clone", sub="off"):
         self.id = next(_ids)
         self.event, self.fmt, self.send, self.langs = event, fmt, send, list(langs)
+        self.voice, self.sub = voice, sub
         self.chat_id, self.user_id = event.chat_id, event.sender_id
         self.cancel = threading.Event()      # tamil_dub idhai paarkkum
         self.task = None                     # download / upload asyncio task
@@ -139,7 +140,8 @@ LANG_NAME = dict(LANG_BTN)
 
 
 def prefs(uid):
-    return SETTINGS.setdefault(uid, {"fmt": "mp4", "send": "video", "langs": ["ta"]})
+    return SETTINGS.setdefault(uid, {"fmt": "mp4", "send": "video", "langs": ["ta"],
+                                     "voice": tamil_dub.VOICE_MODE, "sub": tamil_dub.SUB_MODE})
 
 
 def eff_fmt(pd):
@@ -150,16 +152,23 @@ def eff_send(pd):
     return "document" if eff_fmt(pd) == "mkv" else pd["send"]
 
 
-def describe(fmt, send, langs):
+VOICE_LBL = {"clone": "🧬 அசல் குரல் clone", "fixed": "🎤 நிலையான குரல் (clone இல்ல)"}
+SUB_LBL = {"off": "இல்ல", "soft": "Soft (on/off)", "burn": "🔥 வீடியோவுல ஒட்டி", "both": "Soft + ஒட்டி"}
+
+
+def describe(fmt, send, langs, voice=None, sub=None):
     names = " + ".join(LANG_NAME[l] for l in LANG_ORDER if l in langs)
     snd = "file (document)" if send == "document" or fmt == "mkv" else "video"
-    return f"மொழி: {names}\nFormat: {fmt.upper()} | அனுப்பும் முறை: {snd}"
+    t = f"மொழி: {names}\nFormat: {fmt.upper()} | அனுப்பும் முறை: {snd}"
+    if voice:
+        t += f"\nகுரல்: {VOICE_LBL.get(voice, voice)} | தமிழ் subtitle: {SUB_LBL.get(sub or 'off', sub)}"
+    return t
 
 
 def panel_text(pd):
     langs = pd["langs"]
     t = "🎬 வீடியோ கிடைத்தது ✅\n\n🌐 எந்த மொழியில் dub வேணும்? (ஒண்ணு அல்லது பல தேர்ந்தெடுங்க)\n\n"
-    t += describe(eff_fmt(pd), eff_send(pd), langs)
+    t += describe(eff_fmt(pd), eff_send(pd), langs, pd.get("voice"), pd.get("sub"))
     if len(langs) > 1:
         t += ("\n\n📦 பல மொழி தேர்ந்ததால், எல்லா மொழி audio-வும் ஒரே MKV வீடியோவுக்குள்ள "
               "தனித்தனி track-ஆ இருக்கும். Player-ல (MX Player / VLC) audio track மாத்தி கேட்கலாம்.")
@@ -182,6 +191,12 @@ def panel_buttons(pid, pd):
     s = eff_send(pd)
     rows.append([b(tick(s == "video") + "🎞 Video", f"snd:{pid}:video"),
                  b(tick(s == "document") + "📁 File", f"snd:{pid}:document")])
+    v = pd.get("voice", "clone")
+    rows.append([b(tick(v == "clone") + "🧬 Clone குரல்", f"vc:{pid}:clone"),
+                 b(tick(v == "fixed") + "🎤 நிலையான குரல்", f"vc:{pid}:fixed")])
+    sb = pd.get("sub", "off")
+    rows.append([b(tick(sb == "off") + "Sub இல்ல", f"sb:{pid}:off"), b(tick(sb == "soft") + "Soft", f"sb:{pid}:soft"),
+                 b(tick(sb == "burn") + "🔥 ஒட்டி", f"sb:{pid}:burn")])
     rows.append([b("🚀 தொடங்கு", f"go:{pid}"), b("❌ ரத்து", f"x:{pid}")])
     return rows
 
@@ -356,7 +371,8 @@ async def on_file(event):
     p = prefs(event.sender_id)
     pid = next(_pids)
     pd = {"event": event, "user_id": event.sender_id, "langs": list(p["langs"]) or ["ta"],
-          "fmt": p["fmt"], "send": p["send"], "ts": time.time()}
+          "fmt": p["fmt"], "send": p["send"], "voice": p.get("voice", tamil_dub.VOICE_MODE),
+          "sub": p.get("sub", tamil_dub.SUB_MODE), "ts": time.time()}
     pd["panel"] = await event.reply(panel_text(pd), buttons=panel_buttons(pid, pd))
     PENDING[pid] = pd
 
@@ -365,7 +381,7 @@ def _owner_ok(event, pd):
     return event.sender_id == pd["user_id"] or (ALLOWED and event.sender_id in ALLOWED)
 
 
-@client.on(events.CallbackQuery(pattern=rb"(sel|fmt|snd|go|x):(\d+)(?::(\w+))?"))
+@client.on(events.CallbackQuery(pattern=rb"(sel|fmt|snd|vc|sb|go|x):(\d+)(?::(\w+))?"))
 async def on_panel(event):
     kind = event.data_match.group(1).decode()
     pid = int(event.data_match.group(2))
@@ -408,6 +424,18 @@ async def on_panel(event):
         await event.answer()
         await refresh_panel(pd, pid)
         return
+    if kind == "vc":
+        if arg in ("clone", "fixed"):
+            pd["voice"] = arg
+        await event.answer()
+        await refresh_panel(pd, pid)
+        return
+    if kind == "sb":
+        if arg in ("off", "soft", "burn", "both"):
+            pd["sub"] = arg
+        await event.answer()
+        await refresh_panel(pd, pid)
+        return
     if kind == "snd":
         if eff_fmt(pd) == "mkv" and arg == "video":
             await event.answer("MKV Telegram-ல file-ஆ தான் போகும்.", alert=True)
@@ -421,11 +449,12 @@ async def on_panel(event):
     fmt, send, langs = eff_fmt(pd), eff_send(pd), list(pd["langs"])
     p = prefs(pd["user_id"])
     p["fmt"], p["send"], p["langs"] = pd["fmt"], pd["send"], langs
+    p["voice"], p["sub"] = pd.get("voice", "clone"), pd.get("sub", "off")
     ev = pd["event"]
-    job = Job(ev, fmt, send, langs)
+    job = Job(ev, fmt, send, langs, pd.get("voice", "clone"), pd.get("sub", "off"))
     JOBS[job.id] = job
     pos = queue.qsize() + (1 if ACTIVE["job"] else 0) + 1
-    job.msg = f"வரிசை எண்: {pos}\n{describe(fmt, send, langs)}"
+    job.msg = f"வரிசை எண்: {pos}\n{describe(fmt, send, langs, job.voice, job.sub)}"
     job.status = pd["panel"]
     await event.answer("தொடங்குது 🚀")
     try:
@@ -541,7 +570,8 @@ async def worker():
                     job.msg = msg
                 job.pct = max(job.pct, pct)
 
-            out = await asyncio.to_thread(tamil_dub.dub, src, folder, progress, job.fmt, job.cancel, job.langs)
+            out = await asyncio.to_thread(tamil_dub.dub, src, folder, progress, job.fmt, job.cancel, job.langs,
+                                          job.voice, job.sub)
             if job.cancel.is_set():
                 raise tamil_dub.Cancelled("cancelled")
             job.msg, job.pct = "📤 அனுப்புறேன்...", 98

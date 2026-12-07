@@ -46,6 +46,17 @@ BGM_DUCK_DB   = float(os.environ.get("BGM_DUCK_DB", "3"))     # pesura idathula 
 BGM_CHUNK_MIN = float(os.environ.get("BGM_CHUNK_MIN", "10"))  # neelamaana video-va ivlo nimisha thundaa pirichu demucs (RAM migum)
 ALLOW_BGM_FALLBACK = os.environ.get("ALLOW_BGM_FALLBACK", "0") == "1"  # 0 -> demucs fail na asal audio-va BGM-aa use pannaadhu, error kaattum
 SR           = 24000     # Gemini TTS output sample rate
+# ---- VOICE MODE: clone = asal nadigar kural clone (OmniVoice, GPU vendum) | fixed = clone illa; ovvoru character-kum ORE nilaiyaana kural (edge-tts, GPU thevai illa) ----
+VOICE_MODE   = os.environ.get("VOICE_MODE", "clone").strip().lower()
+VOICE_MODE   = "fixed" if VOICE_MODE in ("fixed", "edge", "random", "noclone") else "clone"
+VOICE_SEED   = int(os.environ.get("VOICE_SEED", "7"))              # fixed mode: kural thervu 'random' aana ORE seed-na ORE kural (marubadi ottinaalum maaraadhu). Vera kural vendaa seed maathunga
+VOICE_MAP    = os.environ.get("VOICE_MAP", "")                    # fixed mode: kai-yaala kural: "C1=ta-IN-ValluvarNeural,C2=ta-IN-PallaviNeural,C3=ta-LK-KumarNeural"
+_OMNI_ENSURED = VOICE_MODE == "clone"                              # fixed mode-la start-la OmniVoice install pannaadhu (laptop-la vegam)
+# ---- SUBTITLE MODE: off | soft (on/off panna mudiyum track) | burn (video-la ottiya Tamil subtitle) | both ----
+SUB_MODE     = os.environ.get("SUB_MODE", "").strip().lower()      # kaali = SUBTITLES=1 irundhaa soft, illaina off
+SUB_FONT     = os.environ.get("SUB_FONT", "Nirmala UI" if os.name == "nt" else "Noto Sans Tamil")
+SUB_SIZE     = int(os.environ.get("SUB_SIZE", "22"))                # burn subtitle font size (1080p-ku ~22-28)
+SUB_FONTS_DIR = os.environ.get("SUB_FONTS_DIR", "")                # font folder (venumna): Linux-la Noto Sans Tamil .ttf irukkura idam
 # ----------------------------------------------------------------------------
 
 
@@ -318,7 +329,8 @@ def ensure_omni_deps():
 
 
 ensure_deps()
-ensure_omni_deps()
+if VOICE_MODE == "clone":
+    ensure_omni_deps()
 import numpy as np
 from google import genai
 from google.genai import types
@@ -2225,6 +2237,15 @@ _state_tts = {"fails": 0, "dead_until": 0.0}
 def assign_edge_voices(chars, lang="ta"):
     """Ovvoru character-kum vera voice + vera pitch (ellarukkum ore kural varaadhu)."""
     pool = LANGS[lang]["edge"]
+    if VOICE_MODE == "fixed":                                # 'random' aana seed-aala ORE order -> ovvoru murai ORE character = ORE kural
+        import random as _rnd
+        rg = _rnd.Random(VOICE_SEED)
+        pool = {g_: rg.sample(v_, len(v_)) for g_, v_ in pool.items()}
+    manual = {}
+    for kv in re.split(r"[,;]", VOICE_MAP):                  # VOICE_MAP="C1=ta-IN-ValluvarNeural,..."
+        if "=" in kv:
+            k_, v_ = kv.split("=", 1)
+            manual[k_.strip()] = v_.strip()
     cnt = {"male": 0, "female": 0}
     out = {}
     for cid, c in chars.items():
@@ -2238,7 +2259,12 @@ def assign_edge_voices(chars, lang="ta"):
         hz += {"high": 14, "mid": 0, "low": -14}.get(c.get("pitch", "mid"), 0)
         r = k // n                                           # ore voice thirumba vandha pitch maathi
         hz += (0, -10, 10, -20, 20)[min(r, 4)] if n else 0
+        if cid in manual:
+            voice = manual[cid]
         out[cid] = (voice, int(max(-50, min(50, hz))))
+    if VOICE_MODE == "fixed":
+        for cid, (v_, hz_) in out.items():
+            print(f"  🎤 {cid} ({chars[cid].get('gender','?')}/{chars[cid].get('age','?')}) -> {v_} pitch {hz_:+d}Hz")
     return out
 
 
@@ -2273,7 +2299,18 @@ def _eng(name):
 
 
 def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
-    """OmniVoice -> Gemini -> edge-tts. (ethuvum fail aanaa exception)"""
+    """OmniVoice -> Gemini -> edge-tts. (ethuvum fail aanaa exception)  |  VOICE_MODE=fixed -> edge-tts MATTUM (ore character = ore kural)"""
+    if VOICE_MODE == "fixed":
+        last = None
+        for _ in range(4):
+            try:
+                _a = edge_tts_np(text, ev, emotion)
+                _eng("edge")
+                return _a
+            except Exception as e:  # noqa
+                last = e
+                time.sleep(2)
+        raise RuntimeError(f"edge-tts fail: {str(last)[:100]}")
     if cid is not None and OMNI["model"] is not None:
         for _try in range(6 if STRICT_VOICE else 3):   # same character voice-ae irukka: thirumba try pannum
             try:
@@ -3116,7 +3153,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
     print(f"[4] {len(lines)} varigalukku {L['name']} kural uruvaakkurom...")
-    if omni_load():
+    if VOICE_MODE != "fixed" and omni_load():
         _P("🧠 OmniVoice குரல்களை தயார் பண்றேன்...", p0)
         omni_prepare_refs(chars, lines, edge_voices, lang)
     todo = [i for i in range(len(lines)) if str(texts[i]).strip()]
@@ -3149,7 +3186,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         except Exception as e:  # noqa
             print(f"  line {i} TTS fail: {str(e)[:120]}")
             return i, np.zeros(int(0.1 * SR), dtype=np.float32)
-        for _k in range(ASR_RETRIES):                  # ulaRal/amaidhi/romba neelam -> vera seed-la marubadi
+        for _k in range(0 if VOICE_MODE == "fixed" else ASR_RETRIES):                  # ulaRal/amaidhi/romba neelam -> vera seed-la marubadi
             if tts_sane(audio, text) and asr_ok(audio, text, lang):
                 break
             _TL.bump = _k + 1
@@ -3178,7 +3215,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             except Exception as e:  # noqa
                 print(f"  line {i} shorten fail: {str(e)[:100]}")
                 break
-        if OMNI_FIT and dur > allowed * 1.05 and OMNI["model"] is not None:
+        if VOICE_MODE != "fixed" and OMNI_FIT and dur > allowed * 1.05 and OMNI["model"] is not None:
             try:                                   # atempo (vegam-aakki) badhil: model-ae andha neram-la iyalbaa pesum
                 fit_t = max(allowed, dur / MAX_SPEEDUP)
                 a2 = omni_speak(cur_text, ln["speaker"], ev, emo, lang, fit=fit_t)
@@ -3902,7 +3939,9 @@ def mix_language(total, bgm, lines, audios, lang):
     return out
 
 
-SUBTITLES = os.environ.get("SUBTITLES", "0") != "0"                 # dub pesura text-a soft subtitle track-aa serkkum
+SUBTITLES = os.environ.get("SUBTITLES", "0") != "0"                 # (pazhaya) 1 = soft subtitle
+if SUB_MODE not in ("off", "soft", "burn", "both"):
+    SUB_MODE = "soft" if SUBTITLES else "off"
 SUBS = {}
 
 
@@ -4008,6 +4047,24 @@ def find_output_sub(video):
 
 
 
+def burn_subs(video, srt, out):
+    """srt-a video-vulle ottum (libass). Windows path / colon prachanai varaama WORK folder-la irundhu relative name-la odum."""
+    check_cancel()
+    name = "burn_sub.srt"
+    shutil.copy(srt, os.path.join(WORK, name))
+    force = (f"FontName={SUB_FONT},FontSize={SUB_SIZE},PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+             f"BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginV=28")
+    vf = f"subtitles={name}:force_style='{force}'"
+    if SUB_FONTS_DIR:
+        vf = f"subtitles={name}:fontsdir='{SUB_FONTS_DIR}':force_style='{force}'"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", os.path.abspath(video), "-map", "0:v:0", "-vf", vf, "-an", "-sn",
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", os.path.abspath(out)]
+    r = subprocess.run(cmd, cwd=WORK, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr[-300:])
+    print(f"  🔤 Tamil subtitle video-vulle ottiyaachu (font: {SUB_FONT})")
+
+
 def mux_all(video, mixes, fmt):
     """Ellaa mozhi audio track-aiyum ORE video file-la serkkum (thaniththaniyaa varaadhu)."""
     check_cancel()
@@ -4015,13 +4072,24 @@ def mux_all(video, mixes, fmt):
     n = len(mixes)
     inputs = f'-i "{video}" ' + "".join(f'-i "{p}" ' for _, p in mixes)
     maps = "-map 0:v:0 " + "".join(f"-map {k + 1}:a " for k in range(n))
-    sub_list = [(l_, SUBS[l_]) for l_, _ in mixes if SUBS.get(l_) and os.path.exists(SUBS[l_])] if SUBTITLES else []
+    sub_list = [(l_, SUBS[l_]) for l_, _ in mixes if SUBS.get(l_) and os.path.exists(SUBS[l_])] if SUB_MODE in ("soft", "both") else []
     keep = []                                                   # asal-la irundhu English subtitle MATTUM (matha ellaam remove)
     if KEEP_ORIG_SUBS:
         pk = find_output_sub(video)
         if pk:
             keep = [pk]
     next_in = n + 1
+    if SUB_MODE in ("burn", "both"):                            # Tamil subtitle-a video-vulle ottum (ellaa player-lum theriyum)
+        first = next((l_ for l_, _ in mixes if SUBS.get(l_) and os.path.exists(SUBS[l_])), None)
+        if first:
+            try:
+                burned = os.path.join(WORK, "burned_video.mkv")
+                burn_subs(video, SUBS[first], burned)
+                inputs += f'-i "{burned}" '
+                maps = maps.replace("-map 0:v:0 ", f"-map {next_in}:v:0 ", 1)
+                next_in += 1
+            except Exception as e:  # noqa
+                print("  burn subtitle fail (subtitle ottaama video varum):", str(e)[:200])
     for kind, ref, _lab in keep:                                # English subtitle MUDHALIL (default aagum)
         if kind == "stream":
             maps += f"-map 0:{ref} "
@@ -4069,9 +4137,19 @@ def mux_all(video, mixes, fmt):
 
 
 # ----------------------------- MAIN -----------------------------------------
-def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
-    """Oru video-va thervu seytha mozhi(galil) dub panni, ORE video file-aa output path-a tharum. (Bot idhai kooppidum)"""
-    global WORK, OUTPUT_VIDEO, CANCEL, _P
+def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), voice_mode=None, sub_mode=None):
+    """Oru video-va thervu seytha mozhi(galil) dub panni, ORE video file-aa output path-a tharum. (Bot idhai kooppidum)
+    voice_mode: "clone" | "fixed" (None = VOICE_MODE env)   sub_mode: "off" | "soft" | "burn" | "both" (None = SUB_MODE env)"""
+    global WORK, OUTPUT_VIDEO, CANCEL, _P, VOICE_MODE, SUB_MODE, OMNI_ENABLE, _OMNI_ENSURED
+    if voice_mode:
+        VOICE_MODE = "fixed" if str(voice_mode).lower() in ("fixed", "edge", "random") else "clone"
+    if sub_mode and str(sub_mode).lower() in ("off", "soft", "burn", "both"):
+        SUB_MODE = str(sub_mode).lower()
+    OMNI_ENABLE = (os.environ.get("OMNIVOICE", "1") != "0") and VOICE_MODE == "clone"
+    if VOICE_MODE == "clone" and not _OMNI_ENSURED:
+        _OMNI_ENSURED = True
+        ensure_omni_deps()
+    print(f"  குரல் முறை: {VOICE_MODE} | subtitle: {SUB_MODE}")
     CANCEL = cancel if cancel is not None else threading.Event()
 
     def _P(msg=None, pct=None):  # noqa: F811  (progress + percentage)
@@ -4139,7 +4217,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         _P(f"🌐 {L['native']} மொழிபெயர்க்கிறேன்...", p0)
         texts = step_translate(script, lang)
         audios = step_tts(script, texts, lang, p0, p1)
-        if SUBTITLES:
+        if SUB_MODE != "off":
             try:
                 SUBS[lang] = write_srt(script["lines"], texts, audios, lang)
             except Exception as e:  # noqa
@@ -4154,7 +4232,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if STATS.get("undubbed"):
             progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
                      f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
-        if STATS.get("engine") and not STATS["engine"].get("OmniVoice"):
+        if VOICE_MODE == "clone" and STATS.get("engine") and not STATS["engine"].get("OmniVoice"):
             progress(f"⚠️ OmniVoice வேலை செய்யல ({REPORT.get('omni_status', 'காரணம் தெரியல')}) -> Gemini/edge பொது குரல் பயன்படுத்தப்பட்டது. "
                      f"அதனாலதான் அசல் குரல் match ஆகாது, படிக்கிற மாதிரி இருக்கும். Kaggle-ல GPU ON, internet ON இருக்கான்னு பாருங்க.")
         rep_ = [f"📊 {L['native']} report: {STATS.get('lines_total', 0)} வரிகள்"]
