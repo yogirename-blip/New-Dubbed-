@@ -455,6 +455,16 @@ GROUP BANTER: when 2-3 people chat casually, write it like real friends talking 
 half sentences, fillers (அட, டேய், ஹ்ம், சரி சரி, என்னடா, ஆமால்ல), questions answered with questions. NEVER explain in complete textbook sentences,
 never make a casual chat sound like each person reciting a paragraph. Each line must be SHORTER or equal to the original in speaking time.
 
+ADAPT, DON'T TRANSLATE (professional dub adaptation): the English subtitle is only the gist. Listen to the real voice and copy its rhythm,
+length, pauses, shouts and fillers. Natural Tamil speech works like this:
+(1) DROP subject pronouns when the verb already shows them ("நான் வரேன்" -> "வரேன்", "நீ என்ன பண்ற" -> "என்ன பண்ற");
+(2) react in short bursts ("ஆமா", "சரி", "ம்ம்", "ச்சே", "அடப்பாவி", "என்னது?!");
+(3) let particles carry the attitude: டா, டி, டேய், பா, மா, ல, தான், கூட, சும்மா, போதும், பாத்தியா;
+(4) one idea per line, no long noun phrases, no "which/that" clauses; questions are short and end with -ஆ / -ல / -டா;
+(5) NEVER write the "subtitle voice" (a complete grammatical sentence with subject + object + verb) unless the character is formal.
+Examples: "I will never forgive you." -> "உன்ன மன்னிக்கவே மாட்டேன்டா!"   "What are you doing here?" -> "இங்க என்னடா பண்ற?"
+          "Don't touch me." -> "தொடாத என்ன!"   "I didn't know that." -> "எனக்கு தெரியவே தெரியாதே!"
+
 Speakers: use the video (who is on screen, who is speaking) and the voices to decide who speaks.
 Use stable IDs like C1, C2, C3. The same person must ALWAYS get the same ID.
 {roster}
@@ -531,6 +541,15 @@ reactions and fillers (அட, டேய், ஹ்ம், சரி சரி, 
 EACH CHARACTER SOUNDS DIFFERENT: a cold or serious character speaks short, flat and sharp; a teacher / authority speaks firm;
 only a clearly cute or childlike character gets soft, playful words. Do NOT give every woman a sweet, cute, high-pitched tone
 and do not add cute endings (-ம்மா, -ங்க ணா, -ப்பா) unless the original character really talks like that.
+ADAPT, DON'T TRANSLATE (professional dub adaptation): the English subtitle is only the gist. Listen to the real voice and copy its rhythm,
+length, pauses, shouts and fillers. Natural Tamil speech works like this:
+(1) DROP subject pronouns when the verb already shows them ("நான் வரேன்" -> "வரேன்", "நீ என்ன பண்ற" -> "என்ன பண்ற");
+(2) react in short bursts ("ஆமா", "சரி", "ம்ம்", "ச்சே", "அடப்பாவி", "என்னது?!");
+(3) let particles carry the attitude: டா, டி, டேய், பா, மா, ல, தான், கூட, சும்மா, போதும், பாத்தியா;
+(4) one idea per line, no long noun phrases, no "which/that" clauses; questions are short and end with -ஆ / -ல / -டா;
+(5) NEVER write the "subtitle voice" (a complete grammatical sentence with subject + object + verb) unless the character is formal.
+Examples: "I will never forgive you." -> "உன்ன மன்னிக்கவே மாட்டேன்டா!"   "What are you doing here?" -> "இங்க என்னடா பண்ற?"
+          "Don't touch me." -> "தொடாத என்ன!"   "I didn't know that." -> "எனக்கு தெரியவே தெரியாதே!"
 Rules:
 - Spoken forms: இருக்கிறது->இருக்கு, செய்கிறேன்->பண்றேன்/செய்றேன், சொல்கிறாய்->சொல்ற, வருகிறேன்->வரேன்,
   போகிறேன்->போறேன், இல்லை->இல்ல, வேண்டும்->வேணும், ஆனால்->ஆனா, அதனால்->அதனால, நீங்கள்->நீங்க,
@@ -1227,6 +1246,7 @@ def load_external_script(path):
 
 
 # ------------------- English subtitle-first mode (SUB_FIRST) -------------------
+SUB_POLISH = os.environ.get("SUB_POLISH", "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
 SUB_FIRST = os.environ.get("SUB_FIRST", "1") != "0"        # input-la English subtitle irundhaa adhaiye script-aa edukkum (transcribe / gap-fill thevai illa)
 KEEP_ORIG_SUBS = os.environ.get("KEEP_ORIG_SUBS", "1") != "0"   # asal (English) subtitle track-a output-lum vechukkum
 _TEXT_SUB = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
@@ -1321,42 +1341,59 @@ def parse_srt_text(raw):
     return out
 
 
+_EN_WORDS = set("the you i to a and is it that of me what in this we for do not no on are your my be have with but he she they was so just "
+                "can will don't it's i'm you're yes oh ok well now here there if how why who where get go know see".split())
+
+
+def _english_ratio(texts):
+    toks = re.findall(r"[a-zA-Z']+", " ".join(texts).lower())
+    return (sum(t in _EN_WORDS for t in toks) / len(toks)) if len(toks) >= 8 else 0.0
+
+
 def find_input_subs(video):
-    """Input video-la (alladhu job folder-la subs_en.srt / *.srt) English subtitle irundhaa edukkum -> [{start,end,text}] (illaina [])."""
+    """Pala subtitle track irundhaalum SARIYAANA English dialogue track-a thervu seyyum (unmaiyaana English content + adhiga dialogue varigal).
+    -> [{start,end,text}] (illaina [])."""
     try:
-        raw = None
+        tracks = []                                           # (label, items, english_ratio, bonus)
         side = [f for f in glob.glob(os.path.join(os.path.dirname(os.path.abspath(video)), "*.srt")) if "dubbed" not in os.path.basename(f)]
-        if side:
-            raw = open(sorted(side)[0], encoding="utf-8", errors="ignore").read()
-            print(f"  external subtitle file: {os.path.basename(sorted(side)[0])}")
-        else:
-            r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
-                                "stream=index,codec_name:stream_tags=language,title", "-of", "json", video],
-                               capture_output=True, text=True)
-            streams = json.loads(r.stdout or "{}").get("streams", [])
-            cands = []
-            for st_ in streams:
-                if st_.get("codec_name") not in _TEXT_SUB:
-                    continue
-                tg = {k.lower(): str(v).lower() for k, v in (st_.get("tags") or {}).items()}
-                lang, title = tg.get("language", ""), tg.get("title", "")
-                if lang in ("tam", "ta") or "tamil" in title:
-                    continue                                  # munnaadi nam podda Tamil track-a edukkaadhu
-                score = 2 if (lang in ("eng", "en") or "english" in title) else (1 if lang in ("", "und") else 0)
-                if score:
-                    cands.append((score, st_["index"]))
-            if not cands:
-                return []
-            idx = sorted(cands, key=lambda c: (-c[0], c[1]))[0][1]
-            tmp = os.path.join(WORK, "input_subs.srt")
+        for f_ in sorted(side):
+            it = parse_srt_text(open(f_, encoding="utf-8", errors="ignore").read())
+            tracks.append((f"file {os.path.basename(f_)}", it, _english_ratio([x["text"] for x in it]), 3))
+        r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "s", "-show_entries",
+                            "stream=index,codec_name:stream_tags=language,title", "-of", "json", video], capture_output=True, text=True)
+        streams = json.loads(r.stdout or "{}").get("streams", [])
+        want = os.environ.get("SUB_STREAM", "").strip()
+        for st_ in streams:
+            if st_.get("codec_name") not in _TEXT_SUB:
+                continue
+            tg = {k.lower(): str(v).lower() for k, v in (st_.get("tags") or {}).items()}
+            lang, title = tg.get("language", ""), tg.get("title", "")
+            idx = st_["index"]
+            if want and str(idx) != want:
+                continue
+            if not want and (lang in ("tam", "ta") or "tamil" in title):
+                continue                                      # nam munnaadi podda Tamil track-a edukkaadhu
+            tmp = os.path.join(WORK, f"input_subs_{idx}.srt")
             rr = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", video, "-map", f"0:{idx}", "-f", "srt", tmp], capture_output=True)
             if rr.returncode != 0 or not os.path.exists(tmp):
-                return []
-            raw = open(tmp, encoding="utf-8", errors="ignore").read()
-        items = parse_srt_text(raw)
-        if len(items) < 3 or sum(1 for x in items if re.search(r"[A-Za-z]", x["text"])) < 0.6 * len(items):
-            return []                                         # English alla / romba kuraivu -> Gemini mode
-        return items
+                continue
+            it = parse_srt_text(open(tmp, encoding="utf-8", errors="ignore").read())
+            bonus = 2 if (lang in ("eng", "en") or "english" in title) else 0
+            if re.search(r"sign|song|forced|karaoke|lyric|commentary", title):
+                bonus -= 5                                    # 'Signs & Songs' / forced track = dialogue illa
+            tracks.append((f"#{idx} {lang or '-'} '{title}'", it, _english_ratio([x["text"] for x in it]), bonus))
+        good = []
+        for lab, it, er, bonus in tracks:
+            print(f"  subtitle track {lab}: {len(it)} varigal, English ratio {er:.2f}")
+            if len(it) >= 3 and er >= 0.22:                  # UNMAIYAANA English content (label thappaa irundhaalum)
+                good.append((bonus * 100 + len(it), lab, it))
+        if not good:
+            return []
+        good.sort(key=lambda g: -g[0])
+        _, lab, it = good[0]
+        print(f"  ✅ thervu seyyappatta subtitle: {lab} ({len(it)} varigal)")
+        REPORT["sub_track"] = lab
+        return it
     except Exception as e:  # noqa
         print("  subtitle read fail:", str(e)[:120])
         return []
@@ -1448,6 +1485,9 @@ def script_from_subs(video, subs):
             print("  snap fail:", str(e)[:150])
     for sp in {l["speaker"] for l in lines}:
         chars.setdefault(sp, {"id": sp, "gender": "male", "age": "adult", "pitch": "mid", "tone": "neutral"})
+    if SUB_POLISH:                                           # subtitle-la irundhu vandha Tamil 'padikkura' maadhiri irukkum -> muzhu polish
+        _P("📝 தமிழை பேச்சு நடைக்கு மாத்துறேன்...", 46)
+        polish(lines, chars)
     for ln in lines:
         ln["tamil"] = colloquial(ln["tamil"])
     still = [ln for ln in lines if FORMAL_RE.search(ln["tamil"])]
@@ -3484,7 +3524,7 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",)):
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
         if REPORT.get("sub_source"):
-            rep_.append(f"English subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள்)")
+            rep_.append(f"English subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள், track {REPORT.get('sub_track', '?')})")
         if STATS.get("sims"):
             rep_.append("குரல் ஒற்றுமை: " + ", ".join(f"{c} {float(np.mean(v)):.2f}" for c, v in STATS["sims"].items()))
         if REPORT.get("verify"):
