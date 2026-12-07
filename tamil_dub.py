@@ -4316,6 +4316,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
 BGM_DIR      = os.environ.get("BGM_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bgm"))
 SIL_BGM_VOL  = float(os.environ.get("SIL_BGM_VOL", "0.35"))      # BGM sathham (0.2 = mella, 0.5 = nalla kekkum)
 SIL_DUCK_DB  = float(os.environ.get("SIL_DUCK_DB", "7"))         # pesura idathula BGM-a ivlo dB kuraikkum
+SIL_LINE_GAP  = float(os.environ.get("SIL_LINE_GAP", "0.10"))      # ரெண்டு வரிக்கு நடுவுல குறைந்த இடைவெளி (நொடி)
+SIL_MAX_SHIFT = float(os.environ.get("SIL_MAX_SHIFT", "2.5"))     # ஒரு வரிய அதிகபட்சம் இவ்ளோ நொடி தள்ளி வைக்கலாம்
 SIL_VOICE_RMS = float(os.environ.get("SIL_VOICE_RMS", "0.1"))    # ellaa kuralum ore alavu sathathula
 BGM_SR       = 44100
 
@@ -4494,6 +4496,7 @@ def mix_silent(total, lines, audios, bgm):
     voice = np.zeros(n, dtype=np.float32)
     duck = np.ones(int(n / (sr * 0.01)) + 2, dtype=np.float32)          # 10ms alavula gain
     g_low = 10 ** (-SIL_DUCK_DB / 20.0)
+    cursor = 0.0                                                          # முந்தின குரல் முடியுற நேரம்
     for idx, (ln, a) in enumerate(zip(lines, audios)):
         if a is None or len(a) < int(0.1 * SR):
             continue
@@ -4502,14 +4505,15 @@ def mix_silent(total, lines, audios, bgm):
         rms = float(np.sqrt((act ** 2).mean())) if len(act) else 0.0
         if rms > 1e-4:
             a = np.clip(a * float(np.clip(SIL_VOICE_RMS / rms, 0.3, 4.0)), -0.95, 0.95)
-        if idx + 1 < len(lines):                                          # adutha vari-oda romba overlap -> mella fade-out
-            lim = int((lines[idx + 1]["start"] + 0.35 - ln["start"]) * SR)
-            if 0.3 * SR < lim < len(a):
-                a = a[:lim].copy()
-                fo = min(int(0.08 * SR), len(a) // 2)
-                a[-fo:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))).astype(np.float32)
+        # முந்தின வரி இன்னும் பேசிட்டிருந்தா இந்த வரிய கொஞ்சம் தள்ளி வைக்கும் (குரல வெட்டவே வெட்டாது / விடவே விடாது)
+        t0 = float(ln["start"])
+        t_place = max(t0, cursor + SIL_LINE_GAP)
+        t_place = min(t_place, t0 + SIL_MAX_SHIFT)                        # ரொம்ப தள்ளிப்போனா மட்டும் லேசா overlap
+        ln["start"] = round(t_place, 2)                                   # subtitle file-உம் குரலோட நேரத்துக்கு வரும்
+        ln["end"] = round(max(float(ln["end"]), t_place + len(a) / SR), 2)
+        cursor = t_place + len(a) / SR
         w = resample_poly(a, 147, 80).astype(np.float32)                  # 24000 -> 44100
-        s = int(ln["start"] * sr)
+        s = int(t_place * sr)
         e = min(n, s + len(w))
         if s < n and e > s:
             voice[s:e] += w[: e - s]
@@ -4533,6 +4537,61 @@ def mix_silent(total, lines, audios, bgm):
         w_.setframerate(sr)
         w_.writeframes(x16.tobytes())
     return path
+
+
+def fix_missing_voices(lines, texts, audios, ev, lang="ta"):
+    """Text இருந்தும் குரல் இல்லாத / ரொம்ப குட்டியா வந்த / சத்தமே இல்லாத வரிகளை தனியா திரும்ப உருவாக்கும்.
+    (edge-tts சில வரிக்கு fail ஆனா, பழைய முறையில அந்த வரி அமைதியா போயிடும்.) -> இன்னும் வராத வரிகளோட index list தரும்."""
+    first_edge = LANGS[lang]["edge"]["male"][0]
+    tdir = os.path.join(WORK, "tts", lang)
+
+    def bad(i):
+        a = audios[i]
+        return bool(str(texts[i]).strip()) and (a is None or len(a) < int(0.15 * SR) or float(np.abs(a).max()) < 0.02)
+
+    miss = [i for i in range(len(lines)) if bad(i)]
+    if not miss:
+        return []
+    print(f"  குரல் இல்லாத {len(miss)} வரிகள் -> திரும்ப முயற்சி...")
+    for i in miss:
+        check_cancel()
+        raw = str(texts[i])
+        tamil_only = re.sub(r"[^\u0B80-\u0BFF0-9 ,.?!]", " ", raw)
+        variants = [tts_text_prep(raw) or raw, re.sub(r"\s+", " ", tamil_only).strip(" ,"), re.sub(r"[^\u0B80-\u0BFF ]", " ", raw).strip()]
+        voices_try = [ev.get(lines[i].get("speaker"), (first_edge, 0)), (first_edge, 0)]
+        got = None
+        for v in voices_try:
+            for txt in variants:
+                if not txt or not re.search(r"[\u0B80-\u0BFF]", txt):
+                    continue
+                for _ in range(3):
+                    try:
+                        x = edge_tts_np(txt, v, "neutral")
+                        if x is not None and len(x) >= int(0.15 * SR) and float(np.abs(x).max()) >= 0.02:
+                            got = x
+                            break
+                    except Exception as e:  # noqa
+                        print(f"    வரி {i} retry fail: {str(e)[:80]}")
+                    time.sleep(1.5)
+                if got is not None:
+                    break
+            if got is not None:
+                break
+        if got is None:
+            continue
+        ln = lines[i]
+        nxt = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
+        allowed = max(ln["end"] - ln["start"], min(nxt - ln["start"] - 0.05, (ln["end"] - ln["start"]) * 1.6 + 0.5))
+        dur = len(got) / SR
+        if dur > allowed:
+            got = speed_np(got, min(dur / allowed, MAX_SPEEDUP))
+        got = declick(got)
+        try:
+            write_wav(os.path.join(tdir, f"{i:05d}.wav"), got)
+        except Exception:  # noqa
+            pass
+        audios[i] = got
+    return [i for i in miss if bad(i)]
 
 
 # ------------------- Silent video: reference குரல் + காட்சிக்கு ஏத்த BGM -------------------
@@ -4777,10 +4836,11 @@ def dub_silent(video, job_dir, progress=print, fmt="mp4", cancel=None, ref_voice
         _P(f"{len(lines)} வரிகள், {len(chars)} characters. குரல் உருவாக்குறேன்...", 32)
         texts = [str(l.get("tamil", "")) for l in lines]
         audios = step_tts(script, texts, "ta", 32, 80)
-        if STATS.get("tts_failed"):
-            progress(f"⚠️ {STATS['tts_failed']} வரிகளுக்கு குரல் வரல. மறுபடி அனுப்பிப் பாருங்க.")
         if used_ref:
             free_gpu()
+        left = fix_missing_voices(lines, texts, audios, ev, "ta")
+        if left:
+            progress("⚠️ இந்த நேரங்களில் குரல் வரல: " + ", ".join(_mmss(lines[i]["start"]) for i in left[:15]) + (" ..." if len(left) > 15 else ""))
         _P("🎵 BGM தயார் பண்றேன்...", 82)
         bgm, bgm_name = None, ""
         if SCENE_BGM and scene_bgm is not None:
