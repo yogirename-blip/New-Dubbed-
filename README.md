@@ -108,3 +108,9 @@ GPU வேணும் (Kaggle / Colab / GPU server). Render CPU-ல் practica
 - Music / [sound effect] / ♪ varigal neekkapadum; '- A / - B' dialogue rendu perukku pirikkum.
 - Tamil subtitle output-la serkkaadhu (`SUBTITLES=0` default); asal English subtitle track output-lum appadiyae irukkum (`KEEP_ORIG_SUBS=1`).
 - Subtitle illaina pazhaya Gemini mode thaan.
+
+## 🎯 Fix 6: sariyaana subtitle track + pechu Tamil
+- Pala subtitle track irundhaa ovvonnaiyum padichu **unmaiyaana English dialogue track**-a thervu seyyum (label thappaa irundhaalum: Spanish/Hindi... English word ratio check; 'Signs & Songs' / forced / commentary track avoid; adhiga dialogue varigal irukkura track-ku priority). Log-la ovvoru track-um + thervu seyyappatta track kaattum; Telegram report-lum "track #N".
+- Venumna kaiyaala: `SUB_STREAM=<stream index>` env.
+- Subtitle mode-la muzhu "pechu nadai" polish pass thirumba vanthuchu (`SUB_POLISH=1`) - munnaadi adhai skip pannadhaala Tamil 'padikkura' maadhiri irundhuchu.
+- Puthu rule ("ADAPT, DON'T TRANSLATE"): pronoun-a drop, short reactions, particles (டா, டி, ல, தான்), one idea per line, subtitle-voice (muzhu grammar vaakkiyam) varaadhu.
