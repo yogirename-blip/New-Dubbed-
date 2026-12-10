@@ -164,3 +164,11 @@ then restart the bot. `requirements.txt` is updated accordingly. When OmniVoice 
 - **Hang fix**: Gemini calls-ku timeout (`GEMINI_TIMEOUT_SEC`, default 240), file-processing wait 15 min cap, edge-tts 60s timeout, Gemini TTS retry kuraichchaachu (429-la neenda kaaththirukkaadhu).
 - ASR (Whisper) pipeline: transformers 5-ku `dtype=` use pannum.
 - **Muhkiyam**: update pannina piragu Kaggle notebook-ai **restart** pannitu bot-a odunga; pazhaya `jobs/*/work/tts` folder-a delete pannunga.
+
+## 🎭 Super Dub (2 engine, நடிப்போடு பேச)
+- `SUPER_DUB=1` (default): ஒவ்வொரு வரிக்கும் அந்த வரியின் அசல் நடிப்பே reference. OmniVoice (2 take) + Maya 2 Native (1 take) -> குரல் ஒற்றுமை + தொனி + நேரம் பார்த்து சிறந்தது.
+- Maya install (ஒரு தடவை): `!bash setup_maya.sh` (Kaggle internet ON). install ஆகலைன்னா OmniVoice மட்டும் வச்சு ஓடும்.
+- `MAYA_REF_LANG=en` : அசல் வீடியோ மொழி (hi, te ...). Japanese/Chinese/Korean வீடியோவுக்கு Maya skip ஆகும் (`MAYA_REF_LANG=none`).
+- Maya தனி GPU-ல ஓட Kaggle "GPU T4 x2" தேர்ந்தெடுங்க (`MAYA_GPU` மூலம் மாத்தலாம்).
+- ஓட்டும் முன் பழைய `jobs/*/work/tts` folder-ஐ delete பண்ணுங்க. 3 மடங்கு வரை நேரம் எடுக்கும்.
+- `SUPER_DUB=0` = பழைய முறை.

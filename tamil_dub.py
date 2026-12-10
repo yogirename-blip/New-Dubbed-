@@ -332,6 +332,7 @@ ensure_deps()
 if VOICE_MODE == "clone":
     ensure_omni_deps()
 import numpy as np
+import super_dub
 from google import genai
 from google.genai import types
 
@@ -2367,6 +2368,14 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 time.sleep(2)
         raise RuntimeError(f"edge-tts fail: {str(last)[:100]}")
     if cid is not None and OMNI["model"] is not None:
+        if super_dub.ENABLED:                          # 2 engine -> சிறந்த take
+            try:
+                a = super_dub.best_take(sys.modules[__name__], text, cid, ev, emotion, lang)
+                if a is not None:
+                    _eng("OmniVoice")
+                    return a
+            except Exception as e:  # noqa
+                print("  super dub skip:", str(e)[:160])
         for _try in range(6 if STRICT_VOICE else 3):   # same character voice-ae irukka: thirumba try pannum
             try:
                 a = omni_speak(text, cid, ev, emotion, lang, bare=(_try >= 2))   # 3-vadhu try-la options illaama (varaadha varigal fix)
@@ -2470,7 +2479,7 @@ STATS = {"tts_failed": 0}
 
 
 # ------------------- OmniVoice (GPU-la local, limit illaadha Tamil TTS) -------------------
-PAUSE_MAX = float(os.environ.get("PAUSE_MAX", "0.35"))            # vari NADUVULA ivlo sec-ku mela nirkkum amaidhi = vettum (munnaadi 0.35)
+PAUSE_MAX = float(os.environ.get("PAUSE_MAX", "0.6" if os.environ.get("SUPER_DUB", "1") != "0" else "0.35"))            # vari NADUVULA ivlo sec-ku mela nirkkum amaidhi = vettum (munnaadi 0.35)
 OMNI_POS_TEMP = float(os.environ.get("OMNI_POS_TEMP", "-1"))      # OmniVoice position_temperature (upstream default 5.0 = romba random -> idaiyila nirkkum). 0 = stable, 5 = pazhaya
 OMNI_CLASS_TEMP = float(os.environ.get("OMNI_CLASS_TEMP", "-1"))
 OMNI_STEPS = int(os.environ.get("OMNI_STEPS", "0"))               # diffusion steps (adhigam = nalla quality, slow)
@@ -2977,7 +2986,7 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
 
 def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=False):
     m = OMNI["model"]
-    ref = OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
+    ref = getattr(_TL, "ref", None) or OMNI.get("refs_emo", {}).get((cid, emotion)) or OMNI["refs"].get(cid)   # andha uNarchi clip irundhaa adhai use pannum
     if m is not None and ref is None:
         ref = omni_ensure_ref(cid)
     if m is None or ref is None or time.time() < OMNI["off_until"]:
@@ -3379,7 +3388,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
     L = LANGS[lang]
     voices = assign_voices(chars)
     edge_voices = assign_edge_voices(chars, lang)
-    STATS.update(engine={}, sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, pauses_fixed=0, knn_used=0, knn_total=0, knn_gain=[], sims={}, lines_total=len(lines))
+    STATS.update(engine={}, super={}, sped=0, asr_retry=0, shortened=0, voice_retry=0, pitch_fixed=0, pauses_fixed=0, knn_used=0, knn_total=0, knn_gain=[], sims={}, lines_total=len(lines))
     tdir = os.path.join(WORK, "tts", lang)
     os.makedirs(tdir, exist_ok=True)
     print(f"[3] Kural thervu ({L['name']}):", {k: voices[k] for k in voices})
@@ -3436,6 +3445,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             return i, read_wav(path)
         c = chars.get(ln["speaker"], {})
         system = style_text(c, ln.get("emotion", "neutral"), lang)
+        _TL.line = (ln, lines)                         # super dub: இந்த வரியின் அசல் நடிப்பு
         text = re.sub(r"\s*\.\s*$", "", str(texts[i])).replace(" - ", ", ")   # nadu-vula 'padikkura' maadhiri full-stop varaadhu
         text = tts_text_prep(text) or str(texts[i])
         if lang == "ta":
@@ -3517,6 +3527,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             check_cancel()
             _, results[i] = work(i)
     _ALLOW_FALLBACK["v"] = False
+    _TL.line = (None, None)
     failed = [i for i in todo if not os.path.exists(wav_path(i))]
     STATS["tts_failed"] = len(failed)
     STATS["untranslated"] = len(lines) - len(todo)
@@ -4510,6 +4521,8 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
             progress(f"⚠️ OmniVoice வேலை செய்யல ({REPORT.get('omni_status', 'காரணம் தெரியல')}) -> Gemini/edge பொது குரல் பயன்படுத்தப்பட்டது. "
                      f"அதனாலதான் அசல் குரல் match ஆகாது, படிக்கிற மாதிரி இருக்கும். Kaggle-ல GPU ON, internet ON இருக்கான்னு பாருங்க.")
         rep_ = [f"📊 {L['native']} report: {STATS.get('lines_total', 0)} வரிகள்"]
+        if STATS.get("super"):
+            rep_.append("Super dub தேர்வு: " + ", ".join(f"{k} {v}" for k, v in STATS["super"].items()))
         if STATS.get("engine"):
             rep_.append("குரல் இன்ஜின்: " + ", ".join(f"{k} {v}" for k, v in STATS["engine"].items()))
         if STATS.get("sped"):
