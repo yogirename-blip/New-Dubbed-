@@ -29,6 +29,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tamil_dub  # noqa  (Gemini key-a ULLE edukkum)
 import story_bot  # noqa  (/story - கதை குரல் mode)
 
+import secrets_vault  # noqa  (Secrets backup / restore)
+secrets_vault.load_all()   # Kaggle Secrets / restore ஆன ஃபைல்-ல இருந்து key எடுக்கும்
+
 API_ID = int(os.environ["TELEGRAM_API_ID"])
 API_HASH = os.environ["TELEGRAM_API_HASH"]
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -777,6 +780,24 @@ async def on_cancel_cmd(event):
     await event.reply(f"🛑 {len(mine)} job ரத்து செய்யப்படுது.")
 
 
+@client.on(events.NewMessage(pattern=r"^/stop"))
+async def on_stop_cmd(event):
+    """Bot-ஐ முழுசா OFF பண்ணும் (ஓடுற job எல்லாம் ரத்தாகும்)."""
+    if ALLOWED and event.sender_id not in ALLOWED:
+        return
+    await event.reply("🔴 Bot OFF ஆகுது...")
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+@client.on(events.NewMessage(pattern=r"^/backup"))
+async def on_backup_cmd(event):
+    """Secrets-ஐ encrypt பண்ணி உங்க chat-க்கு அனுப்பும் (TELEGRAM_ALLOWED வேணும்)."""
+    if not ALLOWED or event.sender_id not in ALLOWED:
+        return
+    msg = await asyncio.to_thread(secrets_vault.backup, sorted(ALLOWED), True)
+    await event.reply("🔐 " + msg)
+
+
 async def say(event, text):
     try:
         await event.reply(text)
@@ -927,6 +948,10 @@ async def main():
     me = await client.get_me()
     print(f"Bot ready: @{me.username}  (Telegram-la poi /start anuppunga)")
     print("Device:", tamil_dub.gpu_info()[1], "(GPU illa na BGM romba mella aagum)")
+    try:
+        print("🔐 Backup:", await asyncio.to_thread(secrets_vault.backup, sorted(ALLOWED)))
+    except Exception as e:  # noqa
+        print("🔐 Backup skip:", str(e)[:120])
 
     # --- mundhaiya run thideernu nindru pochaa? ---
     if prev and not prev.get("clean"):
