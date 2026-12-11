@@ -775,6 +775,14 @@ for _m in [os.environ.get("GEMINI_TEXT_MODEL"), TEXT_MODEL,
 def gen(contents, config=None, what="gemini"):
     """Text/video model-ku call. Oru model fail aana adutha model-ku maarum."""
     last = None
+    try:                                                 # artham maaraama irukka: temperature kuraivu + fixed seed
+        if config is not None:
+            if getattr(config, "temperature", None) is not None and config.temperature > GEMINI_MAX_TEMP:
+                config.temperature = GEMINI_MAX_TEMP
+            if getattr(config, "seed", None) is None and GEMINI_SEED >= 0:
+                config.seed = GEMINI_SEED
+    except Exception:  # noqa
+        pass
     items = contents if isinstance(contents, list) else [contents]
     has_file = any(not isinstance(c, str) for c in items)
     for _rot in range(max(1, len(KEYS))):
@@ -787,6 +795,8 @@ def gen(contents, config=None, what="gemini"):
                 return r
             except Exception as e:  # noqa
                 last = e
+                if "seed" in str(e).lower() and config is not None and getattr(config, "seed", None) is not None:
+                    config.seed = None                   # indha model seed-a ethukkala -> seed illaama thodarum
                 print(f"  {m} work aagala, adutha model try pannuren...")
         if len(KEYS) > 1 and last is not None and _quota_err(last):
             rotate_key()
@@ -1446,6 +1456,11 @@ def load_external_script(path):
 
 # ------------------- English subtitle-first mode (SUB_FIRST) -------------------
 SUB_POLISH = os.environ.get("SUB_POLISH", "1") != "0"        # subtitle mode-lum muzhu "pechu nadai" polish pass
+SCRIPT_SOURCE = os.environ.get("SCRIPT_SOURCE", "audio").lower()   # audio (default): asal KURALAI kettu script (emotion / yaar pesuraanga sariyaa); subtitle: pazhaya subtitle-first
+SUB_CROSSCHECK = os.environ.get("SUB_CROSSCHECK", "1") != "0"      # audio script-ku subtitle-a 'sariyaana artham' hint-aa + audio-la miss aana varigalukku gap-fill-aa use pannum
+MEANING_CHECK = os.environ.get("MEANING_CHECK", "1") != "0"        # kadaisiyaa ovvoru Tamil variyum asal artham-oda othukkudhaanu check panni thappaanadhai sari seyyum
+GEMINI_SEED = int(os.environ.get("GEMINI_SEED", "7"))              # orey input-ku orey output (ovvoru thadavaiyum vera artham varaadhu)
+GEMINI_MAX_TEMP = float(os.environ.get("GEMINI_MAX_TEMP", "0.3"))
 SUB_FIRST = os.environ.get("SUB_FIRST", "1") != "0"        # input-la English subtitle irundhaa adhaiye script-aa edukkum (transcribe / gap-fill thevai illa)
 KEEP_ORIG_SUBS = os.environ.get("KEEP_ORIG_SUBS", "1") != "0"   # asal (English) subtitle track-a output-lum vechukkum
 _TEXT_SUB = ("subrip", "ass", "ssa", "mov_text", "webvtt", "text")
@@ -1763,6 +1778,135 @@ def script_from_subs(video, subs, lang="en", en_items=None):
     return out
 
 
+_NOISE_SUB = re.compile(r"^\W*(?:[♪♫♬]|\[[^\]]*\]|\([^)]*\)|\*[^*]*\*)\W*$")
+
+
+def _sub_clean(t):
+    t = re.sub(r"<[^>]+>|\{[^}]*\}", " ", str(t))
+    t = re.sub(r"\[[^\]]*\]|♪+|♫+", " ", t)
+    return re.sub(r"\s+", " ", t).strip(" -")
+
+
+def sub_crosscheck(video, lines, chars):
+    """Audio-la irundhu eduththa script-ku: (1) overlap aagura subtitle text-a 'sub' hint-aa attach (artham correct-a irukka)
+    (2) audio-la miss aana subtitle varigalai Gemini-la Tamil aakki serkkum."""
+    found = find_input_subs(video)
+    src = found["en"] or found["ta"]
+    if not src:
+        return lines
+    lab, items = src
+    is_en = bool(found["en"])
+    used, miss = 0, []
+    for it in items:
+        txt = _sub_clean(it["text"])
+        if not txt or re.search(r"[♪♫♬]", str(it["text"])) or _NOISE_SUB.match(str(it["text"]).strip()) or len(_norm_chars(txt)) < 2:
+            continue
+        best, bo = None, 0.0
+        for ln in lines:
+            ov = min(ln["end"], it["end"]) - max(ln["start"], it["start"])
+            if ov > bo:
+                best, bo = ln, ov
+        if best is not None and bo >= 0.25:
+            best["sub"] = (best.get("sub", "") + " " + txt).strip() if txt not in best.get("sub", "") else best["sub"]
+            used += 1
+        else:
+            miss.append((it, txt))
+    print(f"  subtitle cross-check: {used} subtitle varigal audio-oda match, {len(miss)} audio-la miss")
+    REPORT["sub_hint"] = used
+    if not miss:
+        return lines
+    ids = sorted(chars.keys())
+    added = 0
+    B = 25
+    for i in range(0, len(miss), B):
+        batch = miss[i:i + B]
+        pay = []
+        for k, (it, txt) in enumerate(batch):
+            prev_ = max((l for l in lines if l["end"] <= it["start"] + 0.2), key=lambda l: l["end"], default=None)
+            nxt_ = min((l for l in lines if l["start"] >= it["end"] - 0.2), key=lambda l: l["start"], default=None)
+            pay.append({"id": k, "sub": txt, "sec": round(it["end"] - it["start"], 1),
+                        "prev": (prev_ or {}).get("tamil", ""), "next": (nxt_ or {}).get("tamil", ""),
+                        "prev_speaker": (prev_ or {}).get("speaker", ""), "next_speaker": (nxt_ or {}).get("speaker", "")})
+        prompt = (f"You are a Tamil dubbing writer. These subtitle lines were NOT caught by the audio transcript. For each, give the casual spoken "
+                  f"Tamil dub line (Tamil script, same meaning, short, speakable in 'sec' seconds), the most likely speaker id from {ids} "
+                  f"(use prev_speaker/next_speaker as hints) and the emotion (neutral|angry|sad|happy|scared|whisper|shout|calm). "
+                  f"Keep every fact; do not add anything. Subtitle language: {'English' if is_en else 'Tamil'}.\n"
+                  f"Return ONLY JSON: {{\"lines\":[{{\"id\":0,\"tamil\":\"...\",\"speaker\":\"C1\",\"emotion\":\"neutral\"}}]}}\n\nINPUT:\n"
+                  + json.dumps(pay, ensure_ascii=False))
+        try:
+            resp = gen(prompt, types.GenerateContentConfig(response_mime_type="application/json", temperature=0.2), what="sub-gap")
+            for r_ in parse_json(resp.text).get("lines", []):
+                k = int(r_["id"])
+                t = str(r_.get("tamil", "")).strip()
+                if not (0 <= k < len(batch)) or not t or not in_script(t, LANGS["ta"]["rng"]):
+                    continue
+                it, txt = batch[k]
+                sp = r_.get("speaker") if r_.get("speaker") in chars else (ids[0] if ids else "C1")
+                lines.append({"start": round(it["start"], 2), "end": round(it["end"], 2), "speaker": sp, "original": txt,
+                              "english": txt if is_en else "", "tamil": t, "to": "", "scene": "",
+                              "emotion": r_.get("emotion", "neutral"), "sub": txt, "from_sub": True})
+                added += 1
+        except Exception as e:  # noqa
+            print("  subtitle gap-fill fail:", str(e)[:150])
+    lines.sort(key=lambda x: x["start"])
+    REPORT["sub_added"] = added
+    print(f"  subtitle-la irundhu {added} miss aana varigal serthom")
+    return lines
+
+
+MEANING_PROMPT = """You are a strict Tamil dubbing editor. For each item, check whether the Tamil line "ta" carries EXACTLY the same meaning as what the character said.
+Evidence you have: "src" (original words heard in the audio), "en" (English meaning from the audio), "sub" (the official subtitle for that moment - use it to
+resolve mis-heard words and to pick the CORRECT meaning when a phrase has several possible meanings), plus emotion / scene / neighbouring lines.
+Check: facts, names, numbers, negation (not / never), question vs statement, who does what to whom, politeness level, attitude / emotion.
+Return ONLY the items whose Tamil is WRONG, adds something, drops something or has a different meaning. For each give a corrected line in the same casual
+SPOKEN Tamil register (Tamil script, direct speech, no "...என்று" ending, similar length - at most "max_chars" characters).
+Do NOT touch lines that are already right. Do not rewrite for style only.
+Return ONLY JSON: {{"fix":[{{"id":0,"tamil":"corrected line","why":"very short English reason"}}]}}  (empty list if everything is fine)
+
+INPUT:
+{items}"""
+
+
+def meaning_check(lines, chars):
+    """Polish-ukku appuram: ovvoru Tamil vari-yum asal artham (audio text + subtitle)-oda othukkudhaanu paarkkum; thappaanadhai maatthum."""
+    idx, items = [], []
+    for n, ln in enumerate(lines):
+        t = str(ln.get("tamil", "")).strip()
+        ref = (ln.get("english") or "") + (ln.get("original") or "") + (ln.get("sub") or "")
+        if not t or not ref.strip():
+            continue
+        idx.append(n)
+        items.append({"id": len(items), "src": ln.get("original", ""), "en": ln.get("english", ""), "sub": ln.get("sub", ""),
+                      "emotion": ln.get("emotion", "neutral"), "scene": ln.get("scene", ""), "to": ln.get("to", ""),
+                      "ta": t, "max_chars": max(8, int(max(t.__len__(), (ln["end"] - ln["start"]) * 11) * 1.15)),
+                      "prev": lines[n - 1].get("tamil", "") if n > 0 else "", "next": lines[n + 1].get("tamil", "") if n + 1 < len(lines) else ""})
+    fixed = 0
+    B = 25
+    for i in range(0, len(items), B):
+        batch = items[i:i + B]
+        try:
+            resp = gen(MEANING_PROMPT.format(items=json.dumps(batch, ensure_ascii=False)),
+                       types.GenerateContentConfig(response_mime_type="application/json", temperature=0.0), what="meaning")
+            for r_ in parse_json(resp.text).get("fix", []):
+                k = int(r_["id"])
+                t = str(r_.get("tamil", "")).strip()
+                if not (0 <= k < len(batch)) or not t:
+                    continue
+                ln = lines[idx[i + k]]
+                if len(t) > len(ln["tamil"]) * 1.6 + 10 or (ln["tamil"] == t):
+                    continue
+                if not in_script(t, LANGS["ta"]["rng"]):
+                    continue
+                print(f"  artham sari: [{ln['tamil']}] -> [{t}]  ({str(r_.get('why', ''))[:60]})")
+                ln["tamil_before_check"] = ln["tamil"]
+                ln["tamil"] = colloquial(t)
+                fixed += 1
+        except Exception as e:  # noqa
+            print("  meaning check fail (skip):", str(e)[:150])
+    REPORT["meaning_fixed"] = fixed
+    print(f"  meaning check: {fixed}/{len(items)} varigal artham sari seyyappattana")
+
+
 def step_script(video):
     SONGS[:] = []                                       # munnaadi job-oda paattu idangal maraiyatum
     script_path = os.path.join(WORK, "script.json")
@@ -1808,7 +1952,7 @@ def step_script(video):
             json.dump(cached, open(script_path, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
         return cached
 
-    if SUB_FIRST:
+    if SUB_FIRST and SCRIPT_SOURCE == "subtitle":
         found = find_input_subs(video)
         pick = None
         if SUB_PREFER == "ta" and found["ta"]:
@@ -1868,11 +2012,33 @@ def step_script(video):
         lines += got
         _P(f"📝 Script எழுதுறேன் (பகுதி {i+1}/{n})", 30 + 20 * (i + 1) / n)
 
+    if not lines and SUB_FIRST and SCRIPT_SOURCE != "subtitle":      # kural-la irundhu onnume kidaikkala -> kadaisi vazhiyaa subtitle
+        try:
+            found_ = find_input_subs(video)
+            pk_ = ("ta", found_["ta"], found_["en"][1] if found_["en"] else None) if (SUB_PREFER == "ta" and found_["ta"]) else \
+                  (("en", found_["en"], None) if found_["en"] else (("ta", found_["ta"], None) if found_["ta"] else None))
+            if pk_:
+                lg_, (lab_, subs_), en_it_ = pk_
+                print(f"[2] kural-la script kidaikkala -> {lg_} subtitle ({len(subs_)} varigal) use pannuren")
+                REPORT["sub_source"] = len(subs_)
+                REPORT["sub_track"] = f"{'Tamil' if lg_ == 'ta' else 'English'} {lab_} (backup)"
+                return script_from_subs(video, subs_, lg_, en_it_)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            print("  subtitle backup fail:", str(e)[:150])
     lines.sort(key=lambda x: x["start"])
     lines = fill_tamil_placeholders(lines)
     lines = fill_gaps(proxy, lines, chars, total)
     lines = fill_gaps(proxy, lines, chars, total)         # rendavadhu pass: innum miss aana idam irundhaa
     lines = fill_gaps(proxy, lines, chars, total)         # moonravadhu pass (Gemini limit-la miss aanavai)
+    if SUB_CROSSCHECK:
+        try:
+            lines = sub_crosscheck(video, lines, chars)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            print("  subtitle cross-check fail (skip):", str(e)[:150])
     voc = os.path.join(WORK, "vocals.wav")
     if os.path.exists(voc):
         try:
@@ -1905,6 +2071,13 @@ def finish_tamil(script):
         polish(still, chars, strict=True)
         for ln in still:
             ln["tamil"] = colloquial(ln["tamil"])
+    if MEANING_CHECK:
+        try:
+            meaning_check(lines, chars)
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            print("  meaning check skip:", str(e)[:150])
     script["tamil_done"] = True
     json.dump(script, open(os.path.join(WORK, "script.json"), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 
@@ -4775,6 +4948,10 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
             rep_.append(f"{STATS['asr_retry']} உளறல் வரிகள் மறுபடி உருவாக்கப்பட்டன")
         if REPORT.get("merged"):
             rep_.append(f"{REPORT['merged']} characters merge")
+        if not REPORT.get("sub_source") and REPORT.get("sub_hint") is not None:
+            rep_.append(f"Script: அசல் குரலில் இருந்து | subtitle உதவி {REPORT.get('sub_hint', 0)} வரிகள், {REPORT.get('sub_added', 0)} miss வரிகள் சேர்த்தது")
+        if REPORT.get("meaning_fixed"):
+            rep_.append(f"{REPORT['meaning_fixed']} வரிகள் அர்த்தம் சரிசெய்யப்பட்டன")
         if REPORT.get("sub_source"):
             rep_.append(f"Subtitle-ல இருந்து script ({REPORT['sub_source']} வரிகள், {REPORT.get('sub_track', '?')})")
         if STATS.get("knn_total"):

@@ -172,3 +172,34 @@ then restart the bot. `requirements.txt` is updated accordingly. When OmniVoice 
 - Maya தனி GPU-ல ஓட Kaggle "GPU T4 x2" தேர்ந்தெடுங்க (`MAYA_GPU` மூலம் மாத்தலாம்).
 - ஓட்டும் முன் பழைய `jobs/*/work/tts` folder-ஐ delete பண்ணுங்க. 3 மடங்கு வரை நேரம் எடுக்கும்.
 - `SUPER_DUB=0` = பழைய முறை.
+
+## 🛠️ Fix 8: வரிகள் இடையில விட்டுப்போகுது / குரல் மாறுது (latest)
+**பிரச்சனை (report-ல பார்த்தது):** `OmniVoice 1, Gemini 4, edge 9` -> 14 வரில 13 வரி வேற (Gemini/edge) குரல்ல வந்துச்சு; 1 character-க்கு அசல் குரல் clip கிடைக்கல.
+- **Gemini/edge-க்கு போறதுக்கு முன்னாடி கடைசி OmniVoice மீட்பு**: model-ஐ reload பண்ணி, சுத்தமான text-ல bare mode-ல மறுபடி முயற்சி (`[tcr/yogi]`, `(..)`, emoji இதெல்லாம் நீக்கி).
+- **GPU-ல ஒரே நேரத்துல ஒரு வரி** (OmniVoice இருக்கும்போது) -> thread மோதல் / OOM fail இல்ல.
+- **OmniVoice தொடர்ந்து fail** ஆனா (4, 10, 20-வது fail) model auto-reload. OOM வந்தா GPU cache free.
+- **வேற குரல்ல வந்த வரி** (இனி அரிதா மட்டும்) -> அசல் character குரலோட pitch-க்கு auto சரிசெய்யும் (`fallback pitch` report-ல வரும்).
+- **கடைசி uyir-kaappu**: எந்த வரியும் அமைதியா போகாது (emergency edge pass).
+- **அசல் clip இல்லாத character**: முதல்ல vocals-ல பேசற இடங்கள்ல இருந்து எடுக்கும்; அதுவும் இல்லன்னா அதே gender-ஓட வேற character-ஓட *அசல் குரல்* reference (generic TTS குரல் இல்ல). `REF_BORROW=0` போட்டா நிறுத்தலாம்.
+- **குரல் check default ON**: `VOICE_MATCH=1`, `VOICE_PITCH_FIX=1` (report-ல `குரல் ஒற்றுமை` வரும்).
+- **தமிழ் உச்சரிப்பு**: எண்கள் (3, 25, 100, 50%) தமிழ் வார்த்தையா மாறி TTS-க்கு போகும். **இலவச தமிழ் ASR** `vasista22/whisper-tamil-medium` (IIT Madras) உளறல் check-க்கு default. load ஆகலன்னா பழைய small-க்கு தானா போகும்.
+- **பழைய `work/tts` folder-ஐ delete பண்ணிட்டு ஓட்டுங்க.**
+
+## 🎙️ IndicF5 (இலவச AI4Bharat தமிழ் குரல் clone) - 2-வது engine
+- **என்ன செய்யும்**: OmniVoice fail ஆனா, Gemini/edge (வேற குரல்) போறதுக்கு முன்னாடி **IndicF5**-ல அதே அசல் குரல் clone பண்ணி பேசும். `SUPER_DUB=1`-ல ஒவ்வொரு வரிக்கும் OmniVoice / Maya / IndicF5 takes-ல குரல் ஒற்றுமை + தொனி + நேரம் பார்த்து சிறந்தது தேர்வாகும்.
+- **Setup (ஒரு தடவை, Kaggle Internet ON)**:
+  1. huggingface.co -> Settings -> Access Tokens -> Create new token (Read) -> `hf_...` copy.
+  2. huggingface.co/ai4bharat/IndicF5 பக்கத்துல **"Agree and access repository"** அழுத்தணும்.
+  3. Kaggle Secrets-ல `HF_TOKEN` சேர்த்து notebook-ல attach பண்ணணும்.
+  4. `!bash setup_indic.sh`
+- install ஆகலன்னா / token இல்லன்னா IndicF5 தானா skip ஆகும் (bot பழைய மாதிரி ஓடும்). `INDIC_F5=0` போட்டா நிறுத்தலாம்.
+- `SOURCE_LANG` (ja/en/hi...) / `INDIC_REF_LANG`: அசல் வீடியோ மொழி - reference clip-ஓட text எடுக்க.
+- License: model weights non-commercial, குரல் clone-க்கு அனுமதி உள்ள குரல்களுக்கு மட்டும் பயன்படுத்தணும்.
+
+## 🎧 Fix 9: அசல் குரல்ல இருந்து டப் (subtitle இல்ல) + சரியான அர்த்தம்
+- **`SCRIPT_SOURCE=audio` (default)**: வீடியோவோட **அசல் குரலை கேட்டு** script எழுதும் -> யார் பேசுறாங்க, emotion, tone சரியா வரும். English subtitle இருந்தாலும் அதை script-ஆ எடுக்காது. பழைய மாதிரி வேணும்னா `SCRIPT_SOURCE=subtitle`.
+- **Subtitle உதவி (`SUB_CROSSCHECK=1`)**: subtitle-ஐ "சரியான அர்த்தம்" hint-ஆ மட்டும் வச்சுக்கும்; குரல்ல கேட்காம miss ஆன வரிகள் இருந்தா subtitle-ல இருந்து சேர்க்கும். (♪ பாட்டு / [sound] வரிகள் சேராது.)
+- **குரல்ல ஒண்ணுமே கிடைக்கலன்னா** மட்டும் subtitle-ல இருந்து script (backup).
+- **அர்த்த check (`MEANING_CHECK=1`)**: Tamil polish முடிஞ்சதும் ஒவ்வொரு வரியையும் அசல் வார்த்தை + subtitle உடன் ஒப்பிட்டு, அர்த்தம் மாறின / விட்டுப்போன / கூடுதலா சேர்ந்த வரிகளை மட்டும் திருத்தும் (negation, கேள்வி/கூற்று, யாருக்கு யார் என்ன செய்றாங்க). Log-ல `artham sari: [பழசு] -> [புதுசு]` வரும்; report-ல "N வரிகள் அர்த்தம் சரிசெய்யப்பட்டன".
+- **ஒவ்வொரு தடவையும் வேற வேற அர்த்தம் வராம இருக்க**: Gemini temperature அதிகபட்சம் 0.3 (`GEMINI_MAX_TEMP`), fixed seed (`GEMINI_SEED=7`).
+- **பழைய `work/script.json`-ஐ delete பண்ணிட்டு ஓட்டுங்க** (இல்லன்னா பழைய subtitle script-ஏ cache-ல இருந்து வரும்).
