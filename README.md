@@ -203,3 +203,10 @@ then restart the bot. `requirements.txt` is updated accordingly. When OmniVoice 
 - **அர்த்த check (`MEANING_CHECK=1`)**: Tamil polish முடிஞ்சதும் ஒவ்வொரு வரியையும் அசல் வார்த்தை + subtitle உடன் ஒப்பிட்டு, அர்த்தம் மாறின / விட்டுப்போன / கூடுதலா சேர்ந்த வரிகளை மட்டும் திருத்தும் (negation, கேள்வி/கூற்று, யாருக்கு யார் என்ன செய்றாங்க). Log-ல `artham sari: [பழசு] -> [புதுசு]` வரும்; report-ல "N வரிகள் அர்த்தம் சரிசெய்யப்பட்டன".
 - **ஒவ்வொரு தடவையும் வேற வேற அர்த்தம் வராம இருக்க**: Gemini temperature அதிகபட்சம் 0.3 (`GEMINI_MAX_TEMP`), fixed seed (`GEMINI_SEED=7`).
 - **பழைய `work/script.json`-ஐ delete பண்ணிட்டு ஓட்டுங்க** (இல்லன்னா பழைய subtitle script-ஏ cache-ல இருந்து வரும்).
+
+---
+## Fix notes (Dec 2026)
+- `libtorchcodec` error → `ensure_torchcodec()` auto-fixes (apt ffmpeg, else removes torchcodec); OmniVoice bare mode now uses tensor ref + our own ASR text. Disable with `TC_FIX=0`.
+- End-of-line "kleech" → stronger tail-burst removal, lead trim (lip sync), fades on every line in the mix.
+- Gemini TTS is now OFF by default (`GEMINI_TTS=1` to turn on). New fallback: Indic Parler-TTS → run `!bash setup_parler.sh` once. Disable with `PARLER_TTS=0`.
+- Engine order: OmniVoice (clone) → IndicF5 → Indic Parler-TTS → edge-tts.

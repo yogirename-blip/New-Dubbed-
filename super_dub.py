@@ -229,6 +229,86 @@ def indic_take(td, text, ref_path, lang):
         return None
 
 
+# ---------------- Indic Parler-TTS worker (Gemini-ku badhil) ----------------
+PARLER_ENABLED = os.environ.get("PARLER_TTS", "1") != "0"
+PARLER_PY = os.environ.get("PARLER_PYTHON", "/kaggle/working/parler_env/bin/python")
+_parler = {"p": None, "q": None, "dead": (not os.path.exists(PARLER_PY)) or (not PARLER_ENABLED), "err": None}
+# மொழி -> (ஆண் குரல், பெண் குரல்)  [ai4bharat/indic-parler-tts பரிந்துரைத்த speakers]
+PARLER_SPK = {"ta": ("Jagadish", "Jaya"), "te": ("Prakash", "Lalitha"), "ml": ("Harish", "Anjali"),
+              "kn": ("Suresh", "Anu"), "hi": ("Rohit", "Divya"), "bn": ("Sagar", "Aditi")}
+PARLER_EMO = {"angry": "Anger", "shout": "Anger", "sad": "Sad", "cry": "Sad", "happy": "Happy", "laugh": "Happy",
+              "scared": "Fear", "fear": "Fear", "surprise": "Surprise", "whisper": "Neutral", "neutral": "Conversation"}
+
+
+def parler_ready():
+    return not _parler["dead"]
+
+
+def _parler_start():
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ)
+    try:
+        import torch
+        env["CUDA_VISIBLE_DEVICES"] = env.get("PARLER_GPU", "1" if torch.cuda.device_count() > 1 else "0")
+    except Exception:  # noqa
+        pass
+    p = subprocess.Popen([PARLER_PY, os.path.join(here, "parler_worker.py")], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True, env=env, bufsize=1)
+    q = queue.Queue()
+
+    def read():
+        for line in p.stdout:
+            if line.startswith("@@"):
+                q.put(json.loads(line[2:]))
+        q.put({"ok": False, "err": "worker நின்றது"})
+
+    threading.Thread(target=read, daemon=True).start()
+    atexit.register(p.kill)
+    ready = q.get(timeout=1200)
+    if not ready.get("ok"):
+        raise RuntimeError(ready.get("err"))
+    _parler.update(p=p, q=q)
+    print("  Indic Parler-TTS ready")
+
+
+def parler_take(td, text, gender, emotion, lang):
+    """Indic Parler-TTS-ல thamizh pechu (generic nalla kural, Gemini-ai vida iyalbu). Illaina None."""
+    code = td.LANGS[lang]["code"]
+    if _parler["dead"] or code not in PARLER_SPK:
+        return None
+    try:
+        m, f = PARLER_SPK[code]
+        spk = f if gender == "female" else m
+        emo = PARLER_EMO.get(str(emotion or "neutral").lower(), "Conversation")
+        desc = (f"{spk} speaks in a {emo} tone with a natural, expressive delivery at a moderate speed and pitch. "
+                f"The recording is very clear, with no background noise, and sounds close up.")
+        out = os.path.join(_TMP, f"parler_{threading.get_ident()}.wav")
+        with _lock:
+            if _parler["p"] is None:
+                _parler_start()
+            _parler["p"].stdin.write(json.dumps({"text": text, "desc": desc, "out": out,
+                                                 "seed": 7 + getattr(td._TL, "bump", 0)}) + "\n")
+            r = _parler["q"].get(timeout=300)
+        if not r.get("ok"):
+            print("  Parler fail:", r.get("err"))
+            return None
+        import soundfile as sf
+        from math import gcd
+        from scipy.signal import resample_poly
+        x, sr = sf.read(out, dtype="float32")     # Parler 44.1kHz -> namma SR
+        if x.ndim > 1:
+            x = x.mean(axis=1)
+        if int(sr) != td.SR:
+            g = gcd(int(sr), td.SR)
+            x = resample_poly(x, td.SR // g, int(sr) // g).astype(np.float32)
+        return td.squeeze_pauses(td.trim_silence(x.astype(np.float32)))
+    except Exception as e:  # noqa
+        _parler["err"] = str(e)[:200]
+        print("  Parler off:", str(e)[:200])
+        _parler["dead"] = True
+        return None
+
+
 # ---------------- best take ----------------
 def best_take(td, text, cid, ev, emotion, lang):
     """td = tamil_dub module. நல்ல take (audio) அல்லது None (பழைய வழி)."""

@@ -265,13 +265,65 @@ def _root_of(err):
     return (m[-1] if m else (err.strip().splitlines() or ["?"])[-1])[:400]
 
 
+_TC_TEST = r"""
+import os, sys, tempfile
+import numpy as np, soundfile as sf
+p = os.path.join(tempfile.mkdtemp(), "t.wav"); sf.write(p, np.zeros(2400, dtype="float32"), 24000)
+try:
+    import torchcodec
+except BaseException:
+    print("TC:absent"); sys.exit(0)
+try:
+    from torchcodec.decoders import AudioDecoder
+    AudioDecoder(p).get_all_samples()
+    print("TC:ok")
+except BaseException as e:
+    print("TC:broken", str(e)[:200].replace(chr(10), " "))
+"""
+
+
+def _tc_state():
+    try:
+        r = subprocess.run([sys.executable, "-c", _TC_TEST], capture_output=True, text=True, timeout=300)
+        m = re.findall(r"^TC:(\w+)", r.stdout or "", flags=re.M)
+        return m[-1] if m else "absent"
+    except Exception:  # noqa
+        return "absent"
+
+
+def ensure_torchcodec():
+    """'Could not load libtorchcodec' (FFmpeg illa) -> OmniVoice ellaa variyum fail aagi Gemini/edge-ku pogum.
+    1) apt-la ffmpeg + libs install  2) adhuvum mudiyalana torchcodec-ae uninstall (appo transformers/torchaudio vera vazhila padikkum).
+    True = environment maaritchu."""
+    if os.environ.get("TC_FIX", "1") == "0":
+        return False
+    if _tc_state() != "broken":
+        return False
+    print("  ⚠ torchcodec/FFmpeg problem (libtorchcodec) -> sari pannuren...")
+    try:
+        subprocess.run(["apt-get", "update", "-qq"], capture_output=True, timeout=300)
+        subprocess.run(["apt-get", "install", "-y", "-qq", "ffmpeg"], capture_output=True, timeout=900)
+    except Exception as e:  # noqa
+        print("  apt ffmpeg skip:", str(e)[:100])
+    if _tc_state() != "broken":
+        print("  torchcodec sari aachu (ffmpeg libs)")
+        return True
+    try:
+        subprocess.run([sys.executable, "-m", "pip", "uninstall", "-y", "-q", "torchcodec"], capture_output=True, timeout=300)
+        print("  torchcodec neekkitten -> soundfile/ffmpeg vazhila padikkum")
+    except Exception as e:  # noqa
+        print("  torchcodec uninstall fail:", str(e)[:100])
+    return True
+
+
 def ensure_omni_deps():
     """OmniVoice (asal kural clone) vendiya packages-a TANAA sari pannum. Unmaiyaana (ROOT) error-a padichu adhukku thaguntha fix."""
     if os.environ.get("OMNIVOICE", "1") == "0":
         return
     had_tf = "transformers" in sys.modules
+    tc_changed = ensure_torchcodec()
     ok, err = _omni_import_test()
-    changed, tries, seen = False, 0, set()
+    changed, tries, seen = tc_changed, 0, set()
     while not ok and tries < 6:
         tries += 1
         root = _root_of(err)
@@ -2370,7 +2422,10 @@ def drop_tail_burst(x):
         gap = (last[0] - prev[1]) * 0.01
         l_peak = float(rms[last[0]:last[1]].max())
         # thaniyaa (gap >= 80ms), chinnadhu (< 0.45s) -> burst, alladhu mudhal pechai vida romba mella
-        if gap >= 0.08 and (l_dur < 0.45 or l_peak < 0.15 * mx):
+        seg_ = x[last[0] * W: last[1] * W]
+        zcr = float(np.mean(np.abs(np.diff(np.signbit(seg_).astype(np.int8))))) if len(seg_) > 8 else 0.0
+        noisy = zcr > 0.30 and l_dur < 0.7                # 'kleech' = hissy/noisy thaniyaana burst
+        if (gap >= 0.08 and (l_dur < 0.45 or l_peak < 0.15 * mx)) or (gap >= 0.05 and noisy):
             x = x[: (prev[1] + 3) * W]
             merged.pop()
         else:
@@ -2411,9 +2466,12 @@ def declick(x):
         idx = np.where(rms > thr)[0]
         if len(idx):
             end_i = min(len(x), (int(idx[-1]) + 1) * W + int(0.03 * SR))
-            x = x[:end_i]
+            thr0 = max(0.002, 0.015 * float(rms.max()))        # arambam: mella consonant-a vettaama, aana neenda mounam illaama
+            i0 = np.where(rms > thr0)[0]
+            st_i = max(0, int(i0[0]) * W - int(0.03 * SR)) if len(i0) else 0
+            x = x[st_i:end_i]                                   # voice onset = line start (lip sync)
     fi = min(int(0.012 * SR), len(x) // 4)
-    fo = min(int(0.12 * SR), len(x) // 3)
+    fo = min(int(0.15 * SR), len(x) // 3)
     x = x.copy()
     if fi > 0:
         x[:fi] *= (0.5 - 0.5 * np.cos(np.linspace(0, np.pi, fi))).astype(np.float32)
@@ -2638,7 +2696,7 @@ def omni_reload():
 def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     _TL.last_engine = None
     a = _speak_core(text, voice, system, ev, emotion, cid, lang)
-    if VOICE_MODE != "fixed" and cid is not None and getattr(_TL, "last_engine", None) in ("Gemini", "edge"):
+    if VOICE_MODE != "fixed" and cid is not None and getattr(_TL, "last_engine", None) in ("Gemini", "edge", "Parler"):
         a = _match_fallback(a, cid)
     return a
 
@@ -2713,7 +2771,17 @@ def _speak_core(text, voice, system, ev, emotion="neutral", cid=None, lang="ta")
         except Exception as e:  # noqa
             print(f"  OmniVoice rescue fail: {str(e)[:140]}")
     text = _sanitize_tts(text)
-    if time.time() >= _state_tts["dead_until"]:
+    if cid is not None and super_dub.parler_ready():            # Gemini-ku badhil: Indic Parler-TTS (AI4Bharat, thamizh)
+        try:
+            _fem = set(LANGS[lang]["edge"].get("female", []))
+            _g = "female" if (ev and ev[0] in _fem) else "male"
+            _pa = super_dub.parler_take(sys.modules[__name__], text, _g, emotion, lang)
+            if _pa is not None and len(_pa) > int(0.2 * SR):
+                _eng("Parler")
+                return _pa
+        except Exception as e:  # noqa
+            print("  Parler skip:", str(e)[:120])
+    if GEMINI_TTS and time.time() >= _state_tts["dead_until"]:
         try:
             a = tts(text, voice, system)
             _state_tts["fails"] = 0
@@ -2809,6 +2877,7 @@ OMNI_LANG = os.environ.get("OMNI_LANG", "auto")                    # "auto" -> o
 OMNI_EMO_REF = os.environ.get("OMNI_EMO_REF", "0") == "1"       # 1 -> emotion-wise vera reference clip (kural maaralaam!). Default 0 = ovvoru character-kum ORE kural
 _ALLOW_FALLBACK = {"v": False}                                   # kadaisi marubadi round-la mattum vera engine-a anumadhikkum (line vittu pogaama irukka)
 KEEP_NONVERBAL = os.environ.get("KEEP_NONVERBAL", "1") != "0"    # 1 -> dub illaadha chinna sathangal (moochu, munangal, kathal <=0.7s) asal-a serkkum
+GEMINI_TTS = os.environ.get("GEMINI_TTS", "0") != "0"            # 0 (default) -> Gemini TTS vendaam (mosamaana kural); 1 -> mattum use pannum
 STRICT_VOICE = os.environ.get("STRICT_VOICE", "1") != "0"        # 1 -> OmniVoice fail aanaalum Gemini/edge-ku maaraadhu (oru character = oru kural); marubadi try pannum
 OMNI_FIT = os.environ.get("OMNI_FIT", "0") != "0"             # 1 -> neelamaana varigalai atempo-vukku munnaadi OmniVoice-ae neram-ku othukki pesum (iyalbaana vegam)
 LOUD_MATCH = os.environ.get("LOUD_MATCH", "1") != "0"         # 1 -> ovvoru dub varium asal kural-oda sathathukku (shout/whisper/normal) othukkum
@@ -3218,7 +3287,28 @@ def _patch_torchaudio_load():
                     if r.returncode != 0 or not r.stdout:
                         raise e
                     return torch.from_numpy(np.frombuffer(r.stdout, dtype=np.float32).copy()).unsqueeze(0), SR
+        orig_save = getattr(torchaudio, "save", None)
+
+        def save(uri, src, sample_rate, *a, **k):
+            try:
+                return orig_save(uri, src, sample_rate, *a, **k)
+            except Exception:  # noqa
+                import soundfile as sf
+                arr = src.detach().cpu().numpy() if hasattr(src, "detach") else np.asarray(src)
+                if arr.ndim == 2:
+                    arr = arr.T
+                sf.write(str(uri), arr, int(sample_rate))
         torchaudio.load = load
+        if orig_save is not None:
+            torchaudio.save = save
+        for _m in list(sys.modules.values()):          # 'from torchaudio import load' nu import pannina module-layum maatthum
+            try:
+                if getattr(_m, "load", None) is orig:
+                    _m.load = load
+                if orig_save is not None and getattr(_m, "save", None) is orig_save:
+                    _m.save = save
+            except Exception:  # noqa
+                pass
         torchaudio._nd_patched = True
         print("  torchaudio.load patch (soundfile/ffmpeg fallback) ON")
     except Exception as e:  # noqa
@@ -3268,7 +3358,12 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
     """m.generate-a pala vidhamaa try pannum (language / duration / ref_text options pirachanai pannina adhai vittuttu).
     Velai seiyra variant-a nyabagam vachukkum. Ellaam fail na ORIGINAL error-a OMNI['last_err']-la vaikkum."""
     if bare:
-        order = [("bare", {}, False)]
+        rt_ = ref[1] or _omni_ref_text(ref)            # ref_text kuduthaa OmniVoice thaanaaga ASR (torchcodec) odaadhu
+        order = []
+        if rt_:
+            order.append(("bare-wave", {"ref_audio": "__wave__", "ref_text": rt_}, False))
+            order.append(("bare-txt", {"ref_text": rt_}, False))
+        order.append(("bare", {}, False))
     else:
         k_nolang = {k: v for k, v in kw.items() if k != "language"}
         k_min = {k: v for k, v in kw.items() if k not in ("language", "duration", "speed")}
@@ -3283,6 +3378,8 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
         k_w = {k: v for k, v in kw.items() if k not in ("language", "duration", "speed")}
         order.append(("wave", dict(k_w, ref_audio="__wave__"), False))
     _patch_torchaudio_load()
+    if OMNI.get("tc_broken"):                          # torchcodec udaindhirukku -> file decode illaama tensor variant mudhalil
+        order = [o for o in order if o[1].get("ref_audio") == "__wave__"] + [o for o in order if o[1].get("ref_audio") != "__wave__"]
     pref = OMNI.get("variant")
     if pref:
         order.sort(key=lambda t: 0 if t[0] == pref else 1)
@@ -3296,6 +3393,10 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
             e["ref_text"] = rt
         try:
             ra = e.pop("ref_audio", ref[0])
+            if ra == "__wave__" and not e.get("ref_text"):
+                rt_w = ref[1] or _omni_ref_text(ref)
+                if rt_w:
+                    e["ref_text"] = rt_w
             if ra == "__wave__":                       # file decode illaama, tensor-aave kuduppom
                 import torch
                 ra = (torch.from_numpy(read_wav(ref[0]).astype(np.float32)).unsqueeze(0), SR)
@@ -3308,6 +3409,8 @@ def _omni_generate(m, text, ref, kw, skw, bare=False):
         except Exception as ex:  # noqa
             last = ex
             OMNI["last_err"] = f"{name}: {type(ex).__name__}: {str(ex).strip()[:220]}"
+            if "torchcodec" in str(ex).lower():
+                OMNI["tc_broken"] = True
             print("  OmniVoice generate fail ->", OMNI["last_err"])
             if "out of memory" in str(ex).lower():
                 free_gpu()
@@ -4557,6 +4660,12 @@ def mix_language(total, bgm, lines, audios, lang):
                 a = a[:lim].copy()
                 fo = min(int(0.08 * SR), len(a) // 2)
                 a[-fo:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fo))).astype(np.float32)
+        a = np.asarray(a, dtype=np.float32).copy()          # ovvoru variyin rendu mulaiyum fade (click-ke vaaippu illa)
+        fi_, fo_ = min(int(0.008 * SR), len(a) // 4), min(int(0.06 * SR), len(a) // 3)
+        if fi_ > 1:
+            a[:fi_] *= np.linspace(0.0, 1.0, fi_, dtype=np.float32)
+        if fo_ > 1:
+            a[-fo_:] *= np.linspace(1.0, 0.0, fo_, dtype=np.float32)
         e = min(len(track), s + len(a))
         if s < len(track) and e > s:
             track[s:e] += a[: e - s]
