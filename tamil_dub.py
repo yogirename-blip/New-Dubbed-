@@ -2514,6 +2514,14 @@ def _speak_core(text, voice, system, ev, emotion="neutral", cid=None, lang="ta")
                     import traceback
                     print(traceback.format_exc()[-1500:])
                 time.sleep(0.5)
+        if super_dub.INDIC_ENABLED and not super_dub._indic["dead"] and OMNI["refs"].get(cid) is not None:
+            try:                                           # OmniVoice fail -> Gemini/edge-ku munnaadi: IndicF5-la ADHE asal kural clone
+                _ia = super_dub.indic_take(sys.modules[__name__], _sanitize_tts(text), OMNI["refs"][cid][0], lang)
+                if _ia is not None and len(_ia) > int(0.2 * SR):
+                    _eng("IndicF5")
+                    return _ia
+            except Exception as e:  # noqa
+                print("  IndicF5 fallback skip:", str(e)[:120])
         if STRICT_VOICE and not _ALLOW_FALLBACK["v"] and OMNI["refs"].get(cid) is not None:
             raise RuntimeError("OmniVoice fail - kural maaraama irukka vera engine-ku pogala (marubadi try)")
         if OMNI["fails"] >= 30:                    # romba fail aanaa mattum konja neram off (voice maaruvathai thavirkka)

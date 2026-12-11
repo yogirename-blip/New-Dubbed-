@@ -11,7 +11,13 @@ ENABLED = os.environ.get("SUPER_DUB", "1") != "0"
 MAYA_PY = os.environ.get("MAYA_PYTHON", "/kaggle/working/maya_env/bin/python")
 MAYA_REF_LANG = os.environ.get("MAYA_REF_LANG", "en")          # அசல் வீடியோ மொழி (en/hi/ta/te/ml/kn...). ja மாதிரி இல்லாத மொழிக்கு Maya skip
 MAYA_LANGS = {"as", "bn", "en", "gu", "hi", "kn", "ml", "mr", "or", "pa", "ta", "te"}
-ASR_NAME = {"en": "english", "hi": "hindi", "ta": "tamil", "te": "telugu", "ml": "malayalam", "kn": "kannada"}
+ASR_NAME = {"en": "english", "hi": "hindi", "ta": "tamil", "te": "telugu", "ml": "malayalam", "kn": "kannada",
+            "ja": "japanese", "ko": "korean", "zh": "chinese"}
+INDIC_ENABLED = os.environ.get("INDIC_F5", "1") != "0"
+INDIC_PY = os.environ.get("INDIC_PYTHON", "/kaggle/working/indic_env/bin/python")
+INDIC_REF_LANG = os.environ.get("INDIC_REF_LANG", os.environ.get("SOURCE_LANG", "en"))   # அசல் வீடியோ மொழி (reference text எடுக்க)
+INDIC_LANGS = {"ta", "te", "ml", "kn", "hi", "bn", "gu", "mr", "or", "pa", "as"}
+_indic = {"p": None, "q": None, "dead": (not os.path.exists(INDIC_PY)) or (not INDIC_ENABLED), "ref_txt": {}, "err": None}
 MIN_REF, MAX_REF = 3.0, 9.0
 _TMP = tempfile.mkdtemp(prefix="superdub_")
 _lock = threading.Lock()
@@ -148,6 +154,81 @@ def maya_take(td, text, ref_path, lang):
         return None
 
 
+
+# ---------------- IndicF5 worker ----------------
+def _indic_start():
+    here = os.path.dirname(os.path.abspath(__file__))
+    env = dict(os.environ)
+    try:
+        import torch
+        env["CUDA_VISIBLE_DEVICES"] = env.get("INDIC_GPU", "1" if torch.cuda.device_count() > 1 else "0")
+    except Exception:  # noqa
+        pass
+    p = subprocess.Popen([INDIC_PY, os.path.join(here, "indic_worker.py")], stdin=subprocess.PIPE,
+                         stdout=subprocess.PIPE, text=True, env=env, bufsize=1)
+    q = queue.Queue()
+
+    def read():
+        for line in p.stdout:
+            if line.startswith("@@"):
+                q.put(json.loads(line[2:]))
+        q.put({"ok": False, "err": "worker நின்றது"})
+
+    threading.Thread(target=read, daemon=True).start()
+    atexit.register(p.kill)
+    ready = q.get(timeout=1200)
+    if not ready.get("ok"):
+        raise RuntimeError(ready.get("err"))
+    _indic.update(p=p, q=q)
+    print("  IndicF5 ready")
+
+
+def _indic_ref(td, ref_path):
+    """(<=10s reference wav path, அதன் text) - IndicF5-க்கு 3-10s clip + transcript வேணும். Text ASR மூலம்."""
+    key = ref_path
+    if key in _indic["ref_txt"]:
+        return _indic["ref_txt"][key]
+    x = td.read_wav(ref_path)
+    path = ref_path
+    if len(x) > 10 * td.SR:
+        path = os.path.join(_TMP, f"indic_ref_{abs(hash(ref_path))}.wav")
+        td.write_wav(path, x[: 10 * td.SR])
+        x = x[: 10 * td.SR]
+    out = td._asr_run(td._to16k(x), ASR_NAME.get(INDIC_REF_LANG, "english")) or {}
+    txt = (out.get("text") or "").strip()
+    res = (path, txt) if txt else None
+    _indic["ref_txt"][key] = res
+    return res
+
+
+def indic_take(td, text, ref_path, lang):
+    """IndicF5-ல அந்த reference குரல்ல தமிழ் text பேசிய audio (illaina None)."""
+    code = td.LANGS[lang]["code"]
+    if _indic["dead"] or code not in INDIC_LANGS:
+        return None
+    try:
+        rr = _indic_ref(td, ref_path)
+        if not rr:
+            return None
+        out = os.path.join(_TMP, f"indic_{threading.get_ident()}.wav")
+        with _lock:
+            if _indic["p"] is None:
+                _indic_start()
+            _indic["p"].stdin.write(json.dumps({"text": text, "ref": rr[0], "ref_text": rr[1], "out": out,
+                                                "seed": 7 + getattr(td._TL, "bump", 0)}) + "\n")
+            r = _indic["q"].get(timeout=300)
+            if not r.get("ok"):
+                _indic["err"] = r.get("err")
+                print("  IndicF5 fail:", r.get("err"))
+                return None
+            return td.squeeze_pauses(td.trim_silence(td.read_wav(out)))
+    except Exception as e:  # noqa
+        _indic["err"] = str(e)[:200]
+        print("  IndicF5 off:", str(e)[:200])
+        _indic["dead"] = True
+        return None
+
+
 # ---------------- best take ----------------
 def best_take(td, text, cid, ev, emotion, lang):
     """td = tamil_dub module. நல்ல take (audio) அல்லது None (பழைய வழி)."""
@@ -176,6 +257,9 @@ def best_take(td, text, cid, ev, emotion, lang):
     m = maya_take(td, text, path, lang)
     if m is not None and len(m) > int(0.2 * td.SR):
         takes.append(("maya", m))
+    ind = indic_take(td, text, path, lang)
+    if ind is not None and len(ind) > int(0.2 * td.SR):
+        takes.append(("indic", ind))
     if not takes:
         return None
 

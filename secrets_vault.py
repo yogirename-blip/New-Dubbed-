@@ -15,7 +15,7 @@ FILENAME = "dub_secrets.enc"
 OUT = "/kaggle/working/restored_secrets.json" if os.path.exists("/kaggle/working") else "./restored_secrets.json"
 HASH_FILE = OUT + ".sent"
 KEYS = (["TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED",
-         "GEMINI_API_KEY", "GEMINI_API_KEYS"] + [f"GEMINI_API_KEY_{i}" for i in range(2, 9)])
+         "GEMINI_API_KEY", "GEMINI_API_KEYS", "HF_TOKEN"] + [f"GEMINI_API_KEY_{i}" for i in range(2, 9)])
 
 
 def _need(mod, pip=None):
