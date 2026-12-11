@@ -2350,11 +2350,127 @@ def edge_tts_np(text, ev, emotion="neutral"):
 
 
 def _eng(name):
+    try:
+        _TL.last_engine = name
+    except Exception:  # noqa
+        pass
     e = STATS.setdefault("engine", {})
     e[name] = e.get(name, 0) + 1
 
 
+_TA_U = ["பூஜ்ஜியம்", "ஒன்று", "இரண்டு", "மூன்று", "நான்கு", "ஐந்து", "ஆறு", "ஏழு", "எட்டு", "ஒன்பது"]
+_TA_T1 = ["பத்து", "பதினொன்று", "பன்னிரண்டு", "பதிமூன்று", "பதினான்கு", "பதினைந்து", "பதினாறு", "பதினேழு", "பதினெட்டு", "பத்தொன்பது"]
+_TA_TENS = ["", "", "இருபது", "முப்பது", "நாற்பது", "ஐம்பது", "அறுபது", "எழுபது", "எண்பது", "தொண்ணூறு"]
+_TA_TENS_P = ["", "", "இருபத்து", "முப்பத்து", "நாற்பத்து", "ஐம்பத்து", "அறுபத்து", "எழுபத்து", "எண்பத்து", "தொண்ணூற்று"]
+_TA_H = ["", "நூறு", "இருநூறு", "முந்நூறு", "நானூறு", "ஐந்நூறு", "அறுநூறு", "எழுநூறு", "எண்ணூறு", "தொள்ளாயிரம்"]
+_TA_HP = ["", "நூற்று", "இருநூற்று", "முந்நூற்று", "நானூற்று", "ஐந்நூற்று", "அறுநூற்று", "எழுநூற்று", "எண்ணூற்று", "தொள்ளாயிரத்து"]
+
+
+def _ta_num(n):
+    """0-99999 -> Tamil words (TTS 'digit'-a thappaa padikkaama irukka). Perisa number-na None."""
+    if n < 0 or n > 99999:
+        return None
+    if n < 10:
+        return _TA_U[n]
+    if n < 20:
+        return _TA_T1[n - 10]
+    if n < 100:
+        t, u = divmod(n, 10)
+        return _TA_TENS[t] if u == 0 else f"{_TA_TENS_P[t]} {_TA_U[u]}"
+    if n < 1000:
+        h, r = divmod(n, 100)
+        return _TA_H[h] if r == 0 else f"{_TA_HP[h]} {_ta_num(r)}"
+    th, r = divmod(n, 1000)
+    head = "ஆயிரம்" if th == 1 else f"{_ta_num(th)} ஆயிரம்"
+    if r == 0:
+        return head
+    return (head[:-2] + "த்து" if head.endswith("ம்") else head) + " " + _ta_num(r)
+
+
+def ta_numbers(text):
+    """Vari-la irukkura 1 / 25 / 2024 / 50% pola numbers-a Tamil vaarththaiyaa maatthum (OmniVoice sariyaa uchcharikka)."""
+    t = str(text)
+    t = re.sub(r"(\d{1,5})\s*%", lambda m: (_ta_num(int(m.group(1))) or m.group(1)) + " சதவீதம்", t)
+    t = re.sub(r"(?<![\d.,:/-])(\d{1,5})(?![\d.,:/%-])", lambda m: _ta_num(int(m.group(1))) or m.group(1), t)
+    return t
+
+
+def _is_generic_ref(path):
+    return bool(re.match(r"^ref_(ta|te|ml|kn|hi)_", os.path.basename(str(path))))
+
+
+def _borrow_real_ref(cid, chars):
+    """Character-ku asal clip kidaikkala -> adhey gender-la, asal video-la irundhu eduththa vera character-oda REAL kural reference
+    (generic edge-tts kural-a vida asal video kural-ku nerukkam)."""
+    chars = chars or {}
+    g = chars.get(cid, {}).get("gender")
+    for k, v in OMNI["refs"].items():
+        if k != cid and not _is_generic_ref(v[0]) and chars.get(k, {}).get("gender") == g:
+            return v
+    return None
+
+
+def _match_fallback(a, cid):
+    """Gemini/edge fallback-la vandha varigal asal character kural-oda pitch-ku konduvarum (kural 'thaavi' maaraama irukka)."""
+    try:
+        ref = OMNI["refs"].get(cid)
+        if ref is None or _is_generic_ref(ref[0]):
+            return a
+        cache = OMNI.setdefault("ref_f0", {})
+        if ref[0] not in cache:
+            cache[ref[0]] = f0_median(read_wav(ref[0]))
+        f_r, f_a = cache[ref[0]], f0_median(a)
+        if not f_r or not f_a:
+            return a
+        semi = 12.0 * float(np.log2(f_r / f_a))
+        if abs(semi) < 0.7:
+            return a
+        STATS["fallback_pitch"] = STATS.get("fallback_pitch", 0) + 1
+        return pitch_shift_np(a, float(np.clip(semi, -6.0, 6.0)))
+    except Exception as e:  # noqa
+        print("  fallback pitch match skip:", str(e)[:100])
+        return a
+
+
+def _sanitize_tts(text):
+    """TTS-ai kuzhappura ([tcr/yogi], (SFX), *, emoji, rendu mel thodarum kuriyeedugal) neekki suththamaakkum."""
+    t = str(text)
+    t = re.sub(r"\[[^\]]*\]|\([^)]*\)|\{[^}]*\}|<[^>]*>", " ", t)
+    t = re.sub(r"[*_#~`|\\/^=+<>@]", " ", t)
+    t = re.sub(r"[\U0001F000-\U0001FFFF\u2600-\u27BF\uFE0F]", " ", t)
+    t = re.sub(r"([.!?,])\1+", r"\1", t)
+    t = re.sub(r"\s+", " ", t).strip(" -,;:")
+    return t or str(text)
+
+
+def omni_reload():
+    """OmniVoice thodarndhu fail aanaa (OOM / GPU state kedu) model-a free panni marubadi etthum. Fail na pazhaya model-ae."""
+    with _omni_lock:
+        old = OMNI.get("model")
+        try:
+            import torch
+            from omnivoice import OmniVoice
+            OMNI["model"] = None
+            free_gpu()
+            m = OmniVoice.from_pretrained("k2-fsa/OmniVoice", device_map="cuda:0", dtype=torch.float16)
+            OMNI["model"], OMNI["variant"], OMNI["fails"], OMNI["off_until"] = m, None, 0, 0.0
+            print("  OmniVoice reload OK")
+            return True
+        except Exception as e:  # noqa
+            OMNI["model"] = old
+            print("  OmniVoice reload fail:", str(e)[:160])
+            return False
+
+
 def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
+    _TL.last_engine = None
+    a = _speak_core(text, voice, system, ev, emotion, cid, lang)
+    if VOICE_MODE != "fixed" and cid is not None and getattr(_TL, "last_engine", None) in ("Gemini", "edge"):
+        a = _match_fallback(a, cid)
+    return a
+
+
+def _speak_core(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
     """OmniVoice -> Gemini -> edge-tts. (ethuvum fail aanaa exception)  |  VOICE_MODE=fixed -> edge-tts MATTUM (ore character = ore kural)"""
     if VOICE_MODE == "fixed":
         last = None
@@ -2378,7 +2494,8 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 print("  super dub skip:", str(e)[:160])
         for _try in range(6 if STRICT_VOICE else 3):   # same character voice-ae irukka: thirumba try pannum
             try:
-                a = omni_speak(text, cid, ev, emotion, lang, bare=(_try >= 2))   # 3-vadhu try-la options illaama (varaadha varigal fix)
+                _t_try = _sanitize_tts(text) if _try >= 3 else text            # 4-vadhu try-la kuzhappura kuriyeedu / [..] neekki
+                a = omni_speak(_t_try, cid, ev, emotion, lang, bare=(_try >= 2))   # 3-vadhu try-la options illaama (varaadha varigal fix)
                 if a is not None:
                     OMNI["fails"] = 0
                     _eng("OmniVoice")
@@ -2386,7 +2503,12 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
                 break
             except Exception as e:  # noqa
                 OMNI["fails"] += 1
+                REPORT["omni_fail_n"] = REPORT.get("omni_fail_n", 0) + 1
                 print(f"  OmniVoice fail ({OMNI['fails']}): {str(e)[:160]}")
+                if "out of memory" in str(e).lower() or "cuda" in str(e).lower():
+                    free_gpu()
+                if OMNI["fails"] in (4, 10, 20):                # thodarndhu fail -> model-a marubadi etthu (kural maaraama sari aagum)
+                    omni_reload()
                 REPORT["omni_status"] = "speak error: " + (OMNI.get("last_err") or f"{type(e).__name__}: {str(e)[:200]}")
                 if OMNI["fails"] <= 2:
                     import traceback
@@ -2397,6 +2519,19 @@ def speak(text, voice, system, ev, emotion="neutral", cid=None, lang="ta"):
         if OMNI["fails"] >= 30:                    # romba fail aanaa mattum konja neram off (voice maaruvathai thavirkka)
             OMNI["off_until"] = time.time() + 60
             OMNI["fails"] = 0
+    if VOICE_MODE != "fixed" and cid is not None and OMNI["model"] is not None and OMNI["refs"].get(cid) is not None:
+        OMNI["rescue_n"] = OMNI.get("rescue_n", 0) + 1               # vera kural-ku pogum munnaadi kadaisi OmniVoice uyir-kaappu
+        try:
+            if OMNI["rescue_n"] % 6 == 1:
+                omni_reload()
+            OMNI["off_until"] = 0.0
+            a = omni_speak(_sanitize_tts(text), cid, ev, emotion, lang, bare=True)
+            if a is not None:
+                _eng("OmniVoice")
+                return a
+        except Exception as e:  # noqa
+            print(f"  OmniVoice rescue fail: {str(e)[:140]}")
+    text = _sanitize_tts(text)
     if time.time() >= _state_tts["dead_until"]:
         try:
             a = tts(text, voice, system)
@@ -2600,6 +2735,15 @@ def omni_prepare_refs(chars, lines, edge_voices, lang="ta"):
             REPORT["ref_generic"] = REPORT.get("ref_generic", 0) + 1
         if got:
             OMNI["refs"][cid] = got
+    if os.environ.get("REF_BORROW", "1") != "0":
+        for cid_ in list(OMNI["refs"].keys()):
+            if _is_generic_ref(OMNI["refs"][cid_][0]):
+                b_ = _borrow_real_ref(cid_, chars)
+                if b_ is not None:
+                    OMNI["refs"][cid_] = b_
+                    REPORT["ref_generic"] = max(0, REPORT.get("ref_generic", 0) - 1)
+                    REPORT["ref_borrowed"] = REPORT.get("ref_borrowed", 0) + 1
+                    print(f"  ⚠️ {cid_}: asal clip illa -> adhey gender asal kural reference (vera character) use pannuren")
     for cid in list(OMNI["refs"].keys()):                    # reference clip-oda gender character-oda gender-ku othukkanum (pombalaikku aambala kural varaama)
         try:
             c_ = chars.get(cid, {})
@@ -2844,6 +2988,11 @@ def omni_ensure_ref(cid):
                 print(f"  ref {cid}: (தாமதமா) அசல் குரல் clip {len(pk[0]) / SR:.1f}s")
     except Exception as e:  # noqa
         print(f"  ref {cid} late-pick fail: {str(e)[:100]}")
+    if got is None and os.environ.get("REF_BORROW", "1") != "0":     # 1b) adhey gender asal kural (generic-ku munnaadi)
+        got = _borrow_real_ref(cid, ctx.get("chars"))
+        if got is not None:
+            REPORT["ref_borrowed"] = REPORT.get("ref_borrowed", 0) + 1
+            print(f"  ⚠️ {cid}: adhey gender asal kural reference use pannuren")
     if got is None:                                          # 2) edge-tts reference (அந்த மொழியில்)
         try:
             ev = (ctx.get("edge_voices") or {}).get(cid) or (LANGS[lang]["edge"]["male"][0], 0)
@@ -3066,7 +3215,7 @@ def omni_speak(text, cid, ev=None, emotion="neutral", lang="ta", fit=None, bare=
 OMNI_STYLE_REF = os.environ.get("OMNI_STYLE_REF", "0") != "0"        # 1 -> kobam/sogam/kathal variga-ku andha uNarchiyil pesina (aana ADHE kural) clip
 STYLE_REF_MIN_SIM = float(os.environ.get("STYLE_REF_MIN_SIM", "0.55"))
 REF_TEXT_AUTO = os.environ.get("REF_TEXT_AUTO", "1") != "0"          # 1 -> reference clip-oda text-a OmniVoice-ae ketkum (Gemini text/neram thappaa irundhaa clone kedum)
-VOICE_MATCH    = os.environ.get("VOICE_MATCH", "0") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
+VOICE_MATCH    = os.environ.get("VOICE_MATCH", "1") != "0"          # 1 -> dub kural asal kural-oda (speaker embedding + pitch) othukkudhaanu paarkkum, illaina vera seed-la marubadi
 VOICE_MIN_SIM  = float(os.environ.get("VOICE_MIN_SIM", "0.50"))      # ECAPA cosine kuraivu (0.30-0.45 vara)
 VOICE_MAX_SEMI = float(os.environ.get("VOICE_MAX_SEMI", "3.0"))      # asal kural-ai vida evvalavu semitone maaralaam (shout / angry-ku +2 extra)
 VOICE_TRIES    = int(os.environ.get("VOICE_TRIES", "6"))
@@ -3074,7 +3223,7 @@ VOICE_BEST_OF  = int(os.environ.get("VOICE_BEST_OF", "3"))           # ovvoru va
 VOICE_GOOD_SIM = float(os.environ.get("VOICE_GOOD_SIM", "0.68"))     # idhukku mela sim irundhaa udane edukkum
 REF_LONG_SEC   = float(os.environ.get("REF_LONG_SEC", "6.0"))        # reference kuraindhapatcham idhu varai (neelamaana clean reference = nalla clone)
 _LAST = {"sim": None}             # oru varikku max seed try
-VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "0") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
+VOICE_PITCH_FIX = os.environ.get("VOICE_PITCH_FIX", "1") != "0"      # 4 try-kkum pitch off na pitch-a asal pitch-ku sari seyyum (poonai / kuzhandhai kural fix)
 REF_TARGET_SEC = float(os.environ.get("REF_TARGET_SEC", "5.0"))      # reference clip kuraindhapatcham evvalavu neram irukkanum (kuttu varigalai serththu)
 _SPK = {"clf": None, "tried": False, "dev": "cpu"}
 
@@ -3197,6 +3346,38 @@ def _cut_voc(voc, s, e):
     return np.frombuffer(r.stdout, dtype=np.float32).copy()
 
 
+def _ref_from_mask(cid, lines, mask, voc):
+    """Vari-neram thappaa irundhaalum (subtitle offset), vocals-la 'kural irukkura' idangalil, indha character-oda varigal kitta
+    irukkura (mathavanga pesaadha) thundugalai serththu asal-kural reference aakkum."""
+    segs = speech_segments(mask, merge=0.3, min_len=0.8)
+    others = [o for o in lines if o.get("speaker") != cid]
+    mine = [o for o in lines if o.get("speaker") == cid]
+    cand = []
+    for a, b in segs:
+        if any(o["start"] < b and o["end"] > a for o in others):
+            continue
+        if mine and not any(o["start"] - 2.0 < b and o["end"] + 2.0 > a for o in mine):
+            continue
+        if _in_song(a, b):
+            continue
+        cand.append((min(b - a, 8.0), a, b))
+    if not cand:
+        return None
+    parts, tot = [], 0.0
+    for d, a, b in sorted(cand, reverse=True):
+        if tot >= max(REF_TARGET_SEC, 5.0) or len(parts) >= 6:
+            break
+        x = _cut_voc(voc, a, a + min(b - a, 8.0))
+        if len(x) < int(0.6 * SR):
+            continue
+        parts += [x, np.zeros(int(0.15 * SR), dtype=np.float32)]
+        tot += len(x) / SR
+    if not parts or tot < 1.0:
+        return None
+    print(f"  ref {cid}: vari-neram match aagala -> vocals-la irundhu {tot:.1f}s asal kural eduthen")
+    return (np.concatenate(parts[:-1]), None, 0.5 * min(tot, 8.0), 0)
+
+
 def pick_reference(cid, lines, mask, voc):
     """Character-oda SUTHAMANA asal kural reference: ?mathavanga ore neram pesura idam illa, speech mattum,
     kuttu varigal mattum irundha 2-4 varigalai serththu >= REF_TARGET_SEC. Palla clip irundha 'medoid' (mathavatrodu adhigam othukkura) clip."""
@@ -3215,10 +3396,19 @@ def pick_reference(cid, lines, mask, voc):
         if frac < 0.3:
             continue
         segs.append((ln, frac, d, overl))
+    if not segs:                                       # romba kuttu / neram thappu -> thalarthi (0.35s, 12% kural) paarkkum
+        for ln in lines:
+            if ln.get("speaker") != cid:
+                continue
+            s_, e_ = ln["start"], ln["end"]
+            a, b = int(s_ / FRAME), int(e_ / FRAME)
+            frac = float(mask[a:b].mean()) if b > a else 0.0
+            if e_ - s_ >= 0.35 and frac >= 0.12:
+                segs.append((ln, frac, e_ - s_, any(o["start"] < e_ and o["end"] > s_ for o in others)))
     clean = [t for t in segs if not t[3]]
     segs = [(l, f, d) for l, f, d, _ in (clean or segs)]    # suththamaana clip illaina kooda asal kural-ae (generic TTS-ku pogaadhu)
     if not segs:
-        return None
+        return _ref_from_mask(cid, lines, mask, voc)
     cands = []                                       # (audio, text|None, score)
     for ln, frac, d in segs:
         if d >= 2.5:
@@ -3450,6 +3640,7 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         text = tts_text_prep(text) or str(texts[i])
         if lang == "ta":
             text = colloquial(text)                    # kadaisi nimisham varaikkum 'ezhuthu Tamil' irundha pechu Tamil-aa maatthum
+            text = ta_numbers(text)
         nxt = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
         orig_len = ln["end"] - ln["start"]
         allowed = max(orig_len, min(nxt - ln["start"] - 0.05, orig_len * 1.6 + 0.5))
@@ -3508,7 +3699,8 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
         return i, audio
 
     results = {i: np.zeros(0, dtype=np.float32) for i in range(len(lines))}
-    with ThreadPoolExecutor(max_workers=TTS_WORKERS) as ex:
+    _workers = 1 if (VOICE_MODE != "fixed" and OMNI["model"] is not None) else TTS_WORKERS   # GPU model orey nerathula onnu dhaan; thread-ellaam ASR/GPU-la mothi fail aagum
+    with ThreadPoolExecutor(max_workers=_workers) as ex:
         for k, (i, a_) in enumerate(ex.map(work, todo)):
             results[i] = a_
             _P(f"🎙️ {L['native']} குரல் உருவாக்குறேன் ({k+1}/{len(todo)} வரிகள்)",
@@ -3528,6 +3720,33 @@ def step_tts(script, texts, lang="ta", p0=50, p1=90):
             _, results[i] = work(i)
     _ALLOW_FALLBACK["v"] = False
     _TL.line = (None, None)
+    failed = [i for i in todo if not os.path.exists(wav_path(i))]
+    if failed:                                             # kadaisi uyir-kaappu: edge-tts (vera vera kural + suththamaana text) - vari amaithiyaa pogaadhu
+        print(f"  {len(failed)} varigal innum varala -> emergency edge-tts pass")
+        pool_ = list(L["edge"]["male"]) + list(L["edge"]["female"])
+        for i in failed:
+            ln = lines[i]
+            ev0 = edge_voices.get(ln["speaker"], (first_edge, 0))
+            cands_ = [ev0] + [(v_, ev0[1]) for v_ in pool_ if v_ != ev0[0]]
+            t_ = _sanitize_tts(str(texts[i]))
+            for ev_ in cands_[:4]:
+                try:
+                    a_ = edge_tts_np(t_, ev_, ln.get("emotion", "neutral"))
+                    if len(a_) < int(0.15 * SR):
+                        continue
+                    a_ = _match_fallback(a_, ln["speaker"])
+                    nxt_ = lines[i + 1]["start"] if i + 1 < len(lines) else ln["end"] + 1.5
+                    allowed_ = max(ln["end"] - ln["start"], min(nxt_ - ln["start"] - 0.05, (ln["end"] - ln["start"]) * 1.6 + 0.5))
+                    if len(a_) / SR > allowed_:
+                        a_ = speed_np(a_, min(len(a_) / SR / allowed_, MAX_SPEEDUP))
+                    a_ = declick(match_loudness(a_, env, ln["start"], ln["end"]))
+                    write_wav(wav_path(i), a_)
+                    results[i] = a_
+                    _eng("edge")
+                    break
+                except Exception as e:  # noqa
+                    print(f"  emergency line {i} fail: {str(e)[:100]}")
+                    time.sleep(1)
     failed = [i for i in todo if not os.path.exists(wav_path(i))]
     STATS["tts_failed"] = len(failed)
     STATS["untranslated"] = len(lines) - len(todo)
@@ -3614,7 +3833,7 @@ def keep_original_where_undubbed(track, lines, audios):
 # ============================ QUALITY MODULE (reliability + original-dub feel) ============================
 ASR_CHECK = os.environ.get("ASR_CHECK", "1") != "0"                  # dub vari-a thirumba Whisper-la ketu text-oda othukkudhaa-nu paarkkum
 ASR_MODEL = os.environ.get("ASR_MODEL", "openai/whisper-small")
-ASR_MODEL_TA = os.environ.get("ASR_MODEL_TA", "")   # Tamil-ku IIT-Madras fine-tuned Whisper (Apache-2.0) - small-a vida romba nalla Tamil ASR
+ASR_MODEL_TA = os.environ.get("ASR_MODEL_TA", "vasista22/whisper-tamil-medium")   # Tamil-ku IIT-Madras fine-tuned Whisper (Apache-2.0) - small-a vida romba nalla Tamil ASR
 ASR_MAX_CER = float(os.environ.get("ASR_MAX_CER", "0.75"))           # idhukku mela 'ulaRal' -> marubadi uruvaakkum
 ASR_RETRIES = int(os.environ.get("ASR_RETRIES", "2"))
 WHISPER_FALLBACK = os.environ.get("WHISPER_FALLBACK", "1") != "0"    # Gemini script fail aanaa Whisper-la mattum
@@ -4517,6 +4736,11 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
         if STATS.get("undubbed"):
             progress(f"ℹ️ {L['native']}: {STATS['undubbed']} பேச்சு இடங்கள்ல dub வரி இல்ல -> அசல் குரல் சேர்க்கல (அமைதி). "
                      f"Script-ல அந்த வரிகள் விடுபட்டிருக்கலாம்.")
+        _eng_ = STATS.get("engine") or {}
+        _fb_ = sum(v for k, v in _eng_.items() if k != "OmniVoice")
+        if VOICE_MODE == "clone" and _eng_ and _fb_ and _eng_.get("OmniVoice"):
+            progress(f"⚠️ {_fb_}/{STATS.get('lines_total', 0)} வரிகள் OmniVoice-ல வரல (Gemini/edge குரல்). "
+                     f"காரணம்: {OMNI.get('last_err') or REPORT.get('omni_status') or 'தெரியல'}")
         if VOICE_MODE == "clone" and STATS.get("engine") and not STATS["engine"].get("OmniVoice"):
             progress(f"⚠️ OmniVoice வேலை செய்யல ({REPORT.get('omni_status', 'காரணம் தெரியல')}) -> Gemini/edge பொது குரல் பயன்படுத்தப்பட்டது. "
                      f"அதனாலதான் அசல் குரல் match ஆகாது, படிக்கிற மாதிரி இருக்கும். Kaggle-ல GPU ON, internet ON இருக்கான்னு பாருங்க.")
@@ -4533,6 +4757,10 @@ def dub(video, job_dir, progress=print, fmt="mp4", cancel=None, langs=("ta",), v
             rep_.append(f"{REPORT['ref_gender']} reference gender சரிசெய்தல்")
         if REPORT.get("ref_generic"):
             rep_.append(f"⚠️ {REPORT['ref_generic']} characters-ku asal குரல் clip கிடைக்கல")
+        if REPORT.get("ref_borrowed"):
+            rep_.append(f"{REPORT['ref_borrowed']} characters-ku சொந்த clip இல்ல -> அதே gender அசல் குரல் பயன்படுத்தினேன்")
+        if STATS.get("fallback_pitch"):
+            rep_.append(f"{STATS['fallback_pitch']} fallback வரிகள் அசல் குரல் pitch-க்கு சரிசெய்தல்")
         if STATS.get("voice_retry") or STATS.get("pitch_fixed"):
             rep_.append(f"குரல் match: {STATS.get('voice_retry', 0)} மறுமுயற்சி, {STATS.get('pitch_fixed', 0)} pitch சரிசெய்தல்")
         if STATS.get("asr_retry"):
